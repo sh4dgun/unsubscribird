@@ -1,6 +1,5 @@
-# un-subscribird 0.30.0, HTTPS clips patch
+# un-subscribird add-on
 
-The published un-subscribird 0.30.0 image plus the change proposed in
-[jbuck2005/unsubscribird#75](https://github.com/jbuck2005/unsubscribird/pull/75): the options
-**Home Assistant address for clips** (`ha_url`) and **Home Assistant CA certificate** (`ha_ca_cert`).
-Use the upstream add-on once a release includes that change.
+Your own bird ID for a Vicohome feeder camera, trained on your birds. No Strings. Just Wings.
+
+Runs on 64-bit x86 or ARM (aarch64) with 8 GB of RAM or more. See the Documentation tab before you install.

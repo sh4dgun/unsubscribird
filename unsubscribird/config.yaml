@@ -1,10 +1,11 @@
-# un-subscribird 0.30.0 with the HTTPS clip fix of jbuck2005/unsubscribird#75 (ha_url, ha_ca_cert).
-# Built locally by the Supervisor: the published 0.30.0 image plus three patched files (see Dockerfile).
-name: un-subscribird (HTTPS clips patch)
+# The add-on runs the same image as docker compose (built from app/ by .github/workflows/release.yml).
+# version must match app/wbs/__init__.py: tests/test_addon.py checks.
+name: un-subscribird (official image, own data)
 description: "Your own bird ID for a Vicohome feeder camera. No Strings. Just Wings."
-version: "0.30.0-https1"
+version: "0.31.0"
 slug: unsubscribird
-url: https://github.com/jbuck2005/unsubscribird/pull/75
+url: https://github.com/jbuck2005/unsubscribird
+image: ghcr.io/jbuck2005/{arch}-unsubscribird
 arch:
   - amd64
   - aarch64
