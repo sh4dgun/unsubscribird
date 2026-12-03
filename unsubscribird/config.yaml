@@ -1,0 +1,50 @@
+# un-subscribird 0.30.0 with the HTTPS clip fix of jbuck2005/unsubscribird#75 (ha_url, ha_ca_cert).
+# Built locally by the Supervisor: the published 0.30.0 image plus three patched files (see Dockerfile).
+name: un-subscribird (HTTPS clips patch)
+description: "Your own bird ID for a Vicohome feeder camera. No Strings. Just Wings."
+version: "0.30.0-https1"
+slug: unsubscribird
+url: https://github.com/jbuck2005/unsubscribird/pull/75
+arch:
+  - amd64
+  - aarch64
+ingress: true
+ingress_port: 8095
+panel_icon: mdi:bird
+panel_title: un-subscribird
+# The kids' page without a Home Assistant login. Off until you give it a port; then keep it on your own network.
+ports:
+  8095/tcp: null
+ports_description:
+  8095/tcp: Kids' page and Settings without Home Assistant (optional)
+services:
+  - mqtt:want
+# Reads the temperature sensor named on the Settings page (Patterns), and nothing else.
+homeassistant_api: true
+map:
+  - type: media
+    read_only: false
+options:
+  site_name: un-subscribird
+  bridge_topic: vicohome_mqtt
+  ha_id: unsubscribird
+  embed_threads: 2
+  detect: true
+schema:
+  site_name: str
+  admin_password: password?
+  host: str?
+  public_url: url?
+  allowed_hosts: str?
+  lmstudio_url: url?
+  lmstudio_model: str?
+  ha_url: url?
+  ha_ca_cert: str?
+  bridge_topic: str
+  ha_id: match(^[a-z0-9_]+$)
+  embed_threads: int(1,16)
+  detect: bool
+  mqtt_host: str?
+  mqtt_port: port?
+  mqtt_user: str?
+  mqtt_password: password?

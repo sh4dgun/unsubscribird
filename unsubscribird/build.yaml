@@ -1,0 +1,3 @@
+build_from:
+  amd64: ghcr.io/jbuck2005/amd64-unsubscribird:0.30.0
+  aarch64: ghcr.io/jbuck2005/aarch64-unsubscribird:0.30.0

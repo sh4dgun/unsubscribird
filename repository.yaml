@@ -1,0 +1,4 @@
+# Home Assistant add-on repository: un-subscribird 0.30.0 with the HTTPS clip fix (jbuck2005/unsubscribird#75).
+name: un-subscribird (HTTPS clips patch)
+url: https://github.com/sh4dgun/unsubscribird
+maintainer: sh4dgun
