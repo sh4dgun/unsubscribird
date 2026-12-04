@@ -12,7 +12,7 @@ arch:
 ingress: true
 ingress_port: 8095
 panel_icon: mdi:bird
-panel_title: un-subscribird
+panel_title: "BIRD!!!"
 # The kids' page without a Home Assistant login. Off until you give it a port; then keep it on your own network.
 ports:
   8095/tcp: null
