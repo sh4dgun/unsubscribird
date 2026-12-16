@@ -58,6 +58,9 @@ PREFS = (
          "and skip LM Studio.", "float", 0, 1),
     Pref("ha_model_confidence", "Recognition", "Trust the model from",
          "Below this the local model's answer isn't reported as certain.", "float", 0, 1),
+    Pref("ha_empty_confidence", "Recognition", "Call a moving clip Empty from",
+         "A bird half out of frame can look Empty to the model. When the clip moved, an Empty answer below this, "
+         "or with a bird boxed by the detector, is Uncertain and waits in Review. 0 = off.", "float", 0, 1),
     Pref("ha_vlm_confidence", "Recognition", "Trust LM Studio from",
          "For species the model doesn't know yet.", "float", 0, 1),
     Pref("ha_wait_vlm_s", "Recognition", "Wait for LM Studio", "Then decide without it.", "int", 0, 86400, unit="s"),

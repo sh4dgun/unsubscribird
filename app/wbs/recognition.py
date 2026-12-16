@@ -178,7 +178,20 @@ class Recognizer:
             return {"species": "Empty", "source": "motion", "confidence": 0.9, "guess": None}, model, vlm
         row = self.db.one("SELECT classes FROM models WHERE active=1")
         classes = json.loads(row["classes"]) if row else None
-        return decide(model, vlm, self.s.ha_model_confidence, self.s.ha_vlm_confidence, classes), model, vlm
+        d = decide(model, vlm, self.s.ha_model_confidence, self.s.ha_vlm_confidence, classes)
+        if d["species"] == "Empty" and d["source"] == "model" and self.doubtful_empty(trace_id, d["confidence"]):
+            d = {"species": UNCERTAIN, "source": "uncertain", "confidence": d["confidence"], "guess": "Empty"}
+        return d, model, vlm
+
+    def doubtful_empty(self, trace_id: str, confidence: float | None) -> bool:
+        """The clip moved but the model says Empty: often a bird at the frame edge. Doubtful below
+        ha_empty_confidence, or when OWL-ViT boxed a bird or squirrel in a frame (a motion box doesn't count)."""
+        if not self.s.ha_empty_confidence:
+            return False
+        if (confidence or 0) < self.s.ha_empty_confidence:
+            return True
+        return self.db.one("""SELECT 1 FROM detections d JOIN frames f ON f.id=d.frame_id
+                              WHERE f.trace_id=? AND f.rejected=0 AND d.source='owlvit'""", trace_id) is not None
 
     def inputs(self, trace_id: str) -> tuple[dict | None, dict | None]:
         model = self.db.one("SELECT * FROM suggestions WHERE trace_id=? AND source='model' ORDER BY id DESC",

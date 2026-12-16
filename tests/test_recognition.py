@@ -139,7 +139,7 @@ def teardown_module(module):
     with main.db.tx() as c:
         c.execute("DELETE FROM models WHERE path='/nonexistent'")
         c.execute("DELETE FROM embeddings WHERE embedder='fake'")
-        c.execute("DELETE FROM visits WHERE trace_id LIKE 'rc0%'")
+        c.execute("DELETE FROM visits WHERE trace_id LIKE 'rc0%' OR trace_id LIKE 'rc1%'")
 
 
 def test_backlog_sets_state_but_fires_no_event():
@@ -307,3 +307,64 @@ def test_a_sure_model_skips_the_wait_and_lmstudio_corrects_it_later(monkeypatch)
         with main.db.tx() as c:
             c.execute("UPDATE visits SET status='frames' WHERE status='done-elsewhere'")
     assert rec("rc101") == ("Northern Cardinal", "lmstudio")
+
+
+def detection(trace, score=0.5, source="owlvit"):
+    fid = main.db.one("SELECT id FROM frames WHERE trace_id=? ORDER BY id LIMIT 1", trace)["id"]
+    with main.db.tx() as c:
+        c.execute("""INSERT INTO detections(frame_id, source, label, score, x1, y1, x2, y2, created)
+                     VALUES (?,?,?,?,?,?,?,?,?)""", (fid, source, "bird", score, 0, 0.8, 0.2, 1, time.time()))
+
+
+def test_a_moving_clip_the_model_calls_empty_needs_a_sure_model_and_no_detector_box(monkeypatch):
+    """A bird half out of frame looks Empty to the model, but the clip moved (it isn't quiet): an Empty answer
+    below ha_empty_confidence, or with an OWL-ViT box in a frame, is Uncertain (guess Empty) for a person."""
+    monkeypatch.setattr(settings, "ha_empty_confidence", 0.98)
+    with main.db.tx() as c:
+        c.execute("UPDATE visits SET rec_at=0")
+        c.execute("DELETE FROM visits WHERE trace_id LIKE 'rc1%'")
+        c.execute("DELETE FROM embeddings WHERE frame_id NOT IN (SELECT id FROM frames)")
+    sink = Sink()
+    r = recognizer(sink)
+    visit("rc101", model=("Empty", 0.97), created_ago=3600)        # moved, model not sure enough of Empty
+    visit("rc102", model=("Empty", 1.0), created_ago=3600)         # sure, but OWL-ViT boxed something
+    detection("rc102")
+    visit("rc103", model=("Empty", 0.99), created_ago=3600)        # sure and nothing boxed: Empty
+    visit("rc104", model=("Empty", 1.0), created_ago=3600)         # a motion box is not a detection
+    detection("rc104", score=None, source="motion")
+    visit("rc105", model=("Blue Jay", 0.9), created_ago=3600)      # birds are not affected
+    assert r.run_once() == 5
+    rec = {t: tuple(main.db.one("SELECT rec_species, rec_source, rec_guess FROM visits WHERE trace_id=?", t))
+           for t in ("rc101", "rc102", "rc103", "rc104", "rc105")}
+    assert rec["rc101"] == ("Uncertain", "uncertain", "Empty")
+    assert rec["rc102"] == ("Uncertain", "uncertain", "Empty")
+    assert rec["rc103"] == ("Empty", "model", None)
+    assert rec["rc104"] == ("Empty", "model", None)
+    assert rec["rc105"] == ("Blue Jay", "model", None)
+    events = [json.loads(p)["event_type"] for t, p, _ in sink.msgs if t == "unsubscribird/event"]
+    assert events == ["uncertain", "uncertain", "empty", "empty", "bird"]
+    c = TestClient(main.app)
+    queue = [v["trace_id"] for v in c.get("/api/visits?queue=uncertain&limit=100").json()["visits"]]
+    assert {"rc101", "rc102"} <= set(queue) and not {"rc103", "rc104"} & set(queue)
+
+
+def test_quiet_and_labelled_visits_keep_their_answer(monkeypatch):
+    monkeypatch.setattr(settings, "ha_empty_confidence", 0.98)
+    sink = Sink()
+    r = recognizer(sink)
+    visit("rc111", model=("Empty", 0.9), created_ago=3600)
+    main.db.set_visit("rc111", quiet=1)                              # nothing moved: still Empty (motion)
+    visit("rc112", model=("Empty", 0.9), created_ago=3600)
+    detection("rc112")
+    fid = main.db.one("SELECT id FROM frames WHERE trace_id='rc112'")["id"]
+    main.db.set_label("rc112", "Empty", [fid], None, "confirmed", {}, [])   # a person said Empty: that wins
+    assert r.decide_visit("rc111")[0]["species"] == "Empty"
+    assert r.decide_visit("rc112")[0]["species"] == "Empty"
+
+
+def test_ha_empty_confidence_zero_turns_the_check_off(monkeypatch):
+    monkeypatch.setattr(settings, "ha_empty_confidence", 0.0)
+    r = recognizer(Sink())
+    visit("rc121", model=("Empty", 0.8), created_ago=3600)
+    detection("rc121")
+    assert r.decide_visit("rc121")[0]["species"] == "Empty"

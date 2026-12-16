@@ -65,6 +65,8 @@ class Settings:
     ha_vlm_confidence: float = field(default_factory=lambda: float(_env("UNSUB_HA_VLM_CONFIDENCE", "0.8")))
     ha_wait_vlm_s: int = field(default_factory=lambda: int(_env("UNSUB_HA_WAIT_VLM_S", "600")))
     ha_model_instant: float = field(default_factory=lambda: float(_env("UNSUB_HA_MODEL_INSTANT", "0.98")))
+    # A clip that moved needs the model this sure (and no detector box) before it is called Empty; 0 = off.
+    ha_empty_confidence: float = field(default_factory=lambda: float(_env("UNSUB_HA_EMPTY_CONFIDENCE", "0.98")))
     ha_max_age_h: float = field(default_factory=lambda: float(_env("UNSUB_HA_MAX_AGE_H", "6")))
     public_url: str = field(default_factory=lambda: (
         _env("UNSUB_PUBLIC_URL") or f"http://{_env('UNSUB_HOST', 'localhost')}:{_env('UNSUB_PORT', '8095')}").rstrip("/"))
