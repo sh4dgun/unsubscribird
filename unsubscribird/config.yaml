@@ -1,11 +1,10 @@
 # The add-on runs the same image as docker compose (built from app/ by .github/workflows/release.yml).
 # version must match app/wbs/__init__.py: tests/test_addon.py checks.
-name: un-subscribird (official image, own data)
+name: un-subscribird (0.31.0 + Empty check, own data)
 description: "Your own bird ID for a Vicohome feeder camera. No Strings. Just Wings."
-version: "0.31.0"
+version: "0.31.0-1"
 slug: unsubscribird
 url: https://github.com/jbuck2005/unsubscribird
-image: ghcr.io/jbuck2005/{arch}-unsubscribird
 arch:
   - amd64
   - aarch64
