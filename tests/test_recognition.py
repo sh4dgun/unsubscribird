@@ -22,17 +22,45 @@ def test_decide_rules():
     assert decide(None, v_hi, 0.75, 0.8)["source"] == "lmstudio"   # no model trained yet
 
 
-def test_unknown_species_goes_to_lmstudio_even_if_model_is_sure():
-    classes = ["Blue Jay", "Black-capped Chickadee", "Empty"]
-    d = decide({"species": "Blue Jay", "confidence": 0.97}, {"species": "Northern Cardinal", "confidence": 0.95},
-               0.75, 0.8, classes)
-    assert (d["species"], d["source"]) == ("Northern Cardinal", "lmstudio")
-    d = decide({"species": "Blue Jay", "confidence": 0.97}, {"species": "Black-capped Chickadee", "confidence": 0.95},
-               0.75, 0.8, classes)                       # both know the species: the (better) model decides
+KNOWN = {"Blue Jay", "Northern Cardinal", "Black-capped Chickadee", "Empty", "Unknown bird"}
+
+
+def test_a_sure_model_beats_lmstudio_even_for_a_species_it_lacks():
+    # LM Studio has no authority over a sure model: a confident VLM once turned nuthatches the model got right
+    # into chickadees and crows, and a hand at the feeder into a Turkey Vulture.
+    m = lambda c: {"species": "Blue Jay", "confidence": c}
+    v = lambda s, c: {"species": s, "confidence": c}
+    d = decide(m(1.0), v("Northern Cardinal", 1.0), 0.75, 0.8, KNOWN)
     assert (d["species"], d["source"]) == ("Blue Jay", "model")
-    d = decide({"species": "Blue Jay", "confidence": 0.97}, {"species": "Northern Cardinal", "confidence": 0.6},
-               0.75, 0.8, classes)                       # LM Studio not sure about the new species: model
-    assert d["source"] == "model"
+    assert decide(m(0.75), v("Northern Cardinal", 0.99), 0.75, 0.8, KNOWN)["source"] == "model"   # at the threshold
+    d = decide(m(0.749), v("Northern Cardinal", 0.8), 0.75, 0.8, KNOWN)                          # model unsure
+    assert (d["species"], d["source"]) == ("Northern Cardinal", "lmstudio")
+    d = decide(m(0.749), v("Northern Cardinal", 0.799), 0.75, 0.8, KNOWN)
+    assert (d["species"], d["source"], d["guess"]) == ("Uncertain", "uncertain", "Northern Cardinal")
+    d = decide(None, v("Northern Cardinal", 0.9), 0.75, 0.8, KNOWN)                              # no model yet
+    assert (d["species"], d["source"]) == ("Northern Cardinal", "lmstudio")
+    assert decide(None, None, 0.75, 0.8, KNOWN)["species"] == "Uncertain"
+
+
+def test_lmstudio_names_outside_the_species_list_stay_uncertain():
+    d = decide({"species": "Blue Jay", "confidence": 0.5}, {"species": "Turkey Vulture", "confidence": 0.95},
+               0.75, 0.8, KNOWN)
+    assert (d["species"], d["source"], d["guess"]) == ("Uncertain", "uncertain", "Turkey Vulture")
+    d = decide(None, {"species": "Turkey Vulture", "confidence": 0.95}, 0.75, 0.8, KNOWN)
+    assert d["species"] == "Uncertain"
+    d = decide(None, {"species": "Turkey Vulture", "confidence": 0.95}, 0.75, 0.8)               # no list: as before
+    assert (d["species"], d["source"]) == ("Turkey Vulture", "lmstudio")
+
+
+def test_canonical_vlm_drops_sex_and_age_words():
+    index = main.species_index()
+    assert main.canonical_vlm("Female Northern Cardinal", index) == "Northern Cardinal"
+    assert main.canonical_vlm("  MALE   northern cardinal ", index) == "Northern Cardinal"
+    assert main.canonical_vlm("adult female Blue Jay", index) == "Blue Jay"
+    assert main.canonical_vlm("Juvenile Black-capped Chickadee", index) == "Black-capped Chickadee"
+    assert main.canonical_vlm("Female Zzzz Bird", index) == "Female Zzzz Bird"      # nothing invented
+    assert main.canonical_vlm("Blue Jay", index) == "Blue Jay" and main.canonical_vlm(None, index) is None
+    assert main.canonical("Female Northern Cardinal", index) == "Female Northern Cardinal"   # labels stay strict
 
 
 def test_event_types():
@@ -78,7 +106,7 @@ def visit(trace, *, vlm=None, model=None, created_ago=0, frames=1):
 
 
 def recognizer(sink):
-    return Recognizer(settings, main.db, sink, canonical=lambda n: main.canonical(n, main.species_index()))
+    return Recognizer(settings, main.db, sink, canonical=lambda n: main.canonical_vlm(n, main.species_index()))
 
 
 def test_waits_for_model_and_lmstudio_then_publishes():
@@ -132,6 +160,46 @@ def test_discovery_and_uncertain_queue_first():
     uncertain = [v["trace_id"] for v in q if v.get("rec_source") == "uncertain"]
     assert uncertain and q[0]["trace_id"] == uncertain[0]             # uncertain visits come first
     assert "rc006" in [v["trace_id"] for v in c.get("/api/visits?queue=uncertain").json()["visits"]]
+
+
+def _add_vlm(trace, frame_index, species, conf):
+    fid = main.db.q("SELECT id FROM frames WHERE trace_id=? ORDER BY id", trace)[frame_index]["id"]
+    main.db.add_suggestion(trace, fid, "vlm", "m", {"bird_present": True, "species": species, "confidence": conf}, "")
+
+
+def _with_model(classes):
+    with main.db.tx() as c:
+        c.execute("DELETE FROM models")
+        c.execute("INSERT INTO models(created, embedder, kind, classes, n_visits, n_frames, metrics, path, active) "
+                  "VALUES (?,?,?,?,?,?,?,?,1)", (time.time(), "x", "logreg", json.dumps(classes), 0, 0, "{}",
+                                                    "/nonexistent"))
+        c.execute("UPDATE visits SET rec_at=0")
+
+
+def test_female_and_male_votes_count_as_one_species():
+    _with_model(["Blue Jay", "Empty"])
+    visit("rc201", vlm=("Female Northern Cardinal", 0.9), model=("Blue Jay", 0.4), frames=3)
+    _add_vlm("rc201", 1, "Northern Cardinal", 0.9)
+    _add_vlm("rc201", 2, "Blue Jay", 0.95)
+    d, _, vlm = recognizer(Sink()).decide_visit("rc201")
+    assert (vlm["species"], vlm["votes"]) == ("Northern Cardinal", 2)
+    assert (d["species"], d["source"]) == ("Northern Cardinal", "lmstudio")
+
+
+def test_a_late_lmstudio_answer_does_not_overwrite_a_sure_model():
+    _with_model(["Blue Jay", "Empty"])
+    sink = Sink()
+    r = recognizer(sink)
+    visit("rc302", model=("Blue Jay", 0.99))
+    main.db.set_visit("rc302", status="frames")
+    assert r.run_once() == 1                                   # sure model: HA hears at once
+    events = len([1 for t, _, _ in sink.msgs if t == "unsubscribird/event"])
+    _add_vlm("rc302", 0, "Black-capped Chickadee", 0.98)       # LM Studio answers minutes later
+    main.db.set_visit("rc302", status="prelabelled")
+    r.refresh("rc302")
+    rec = main.db.one("SELECT rec_species, rec_source FROM visits WHERE trace_id='rc302'")
+    assert tuple(rec) == ("Blue Jay", "model")
+    assert len([1 for t, _, _ in sink.msgs if t == "unsubscribird/event"]) == events   # no event replayed
 
 
 def teardown_module(module):
@@ -255,16 +323,25 @@ def test_sighting_event_species_typed_and_no_empty():
     assert "availability_topic" not in cfg and "Blue Jay" in cfg["event_types"] and "Empty" not in cfg["event_types"]
     visit("rc040", vlm=("Blue Jay", 0.95))
     visit("rc041", vlm=("Empty", 1.0))
-    visit("rc042", vlm=("Snowy Owl", 0.97))           # not in the species list: event_types must grow first
-    r.run_once()
+    with main.db.tx() as c:   # added on the Dataset page after discovery: event_types must grow first
+        c.execute("INSERT INTO species(name, scientific, kind) VALUES ('Snowy Owl', 'Bubo scandiacus', 'bird')")
+    visit("rc042", vlm=("Snowy Owl", 0.97))
+    visit("rc043", vlm=("Turkey Vulture", 0.97))      # not on the species list: only a guess, no sighting
+    try:
+        r.run_once()
+    finally:
+        with main.db.tx() as c:
+            c.execute("DELETE FROM species WHERE name='Snowy Owl'")
     sightings = [json.loads(p)["event_type"] for t, p, _ in sink.msgs if t == "unsubscribird/sighting"]
     assert sightings == ["Blue Jay", "Snowy Owl"]
+    assert tuple(main.db.one("SELECT rec_species, rec_guess FROM visits WHERE trace_id='rc043'")) == \
+        ("Uncertain", "Turkey Vulture")
     owl_cfg_i = max(i for i, (t, p, _) in enumerate(sink.msgs)
                     if t.endswith("/sighting/config") and "Snowy Owl" in json.loads(p)["event_types"])
     owl_evt_i = max(i for i, (t, p, _) in enumerate(sink.msgs) if t == "unsubscribird/sighting")
     assert owl_cfg_i < owl_evt_i
     today = json.loads(sink.last("unsubscribird/today"))
-    assert [s["species"] for s in today["sightings"]][:2] == ["Snowy Owl", "Blue Jay"]
+    assert [s["species"] for s in today["sightings"]][:3] == ["Uncertain", "Snowy Owl", "Blue Jay"]
     assert all(s["species"] != "Empty" for s in today["sightings"]) and len(json.dumps(today)) < 16000
 
 
@@ -293,7 +370,8 @@ def test_a_sure_model_skips_the_wait_and_lmstudio_corrects_it_later(monkeypatch)
     assert r.run_once() == 1
     assert rec("rc101") == ("Blue Jay", "model") and rec("rc102") == (None, None)
 
-    # LM Studio answers later with a species the model has never learned: Home Assistant is told the new answer.
+    # LM Studio answers later with a species the model has never learned: the sure model still stands
+    # (LM Studio only decides when the model is unsure; a person adds a new species by labelling it).
     class FakeLM:
         def ask(self, model, jpeg):
             return {"bird_present": True, "species": "Northern Cardinal", "confidence": 0.95}, ""
@@ -306,7 +384,7 @@ def test_a_sure_model_skips_the_wait_and_lmstudio_corrects_it_later(monkeypatch)
     finally:
         with main.db.tx() as c:
             c.execute("UPDATE visits SET status='frames' WHERE status='done-elsewhere'")
-    assert rec("rc101") == ("Northern Cardinal", "lmstudio")
+    assert rec("rc101") == ("Blue Jay", "model")
 
 
 def detection(trace, score=0.5, source="owlvit"):

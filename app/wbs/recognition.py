@@ -2,10 +2,13 @@
 
 Decision per visit (thresholds in config):
   1. the active trained model, if it is confident enough (it only knows species with 3+ confirmed visits);
-  2. otherwise the LM Studio suggestion (consensus over frames), if confident enough (covers new species);
+  2. otherwise the LM Studio suggestion (consensus over frames), if confident enough and on the species list.
+     LM Studio never overrides a sure model, not even for a species the model hasn't learned: it called
+     nuthatches the model got right chickadees and crows. A person adds a new species by labelling it;
   3. otherwise "Uncertain" (best guess kept as an attribute); such visits go to the top of the review queue.
 A visit is decided once the model has seen it AND LM Studio has (or `ha_wait_vlm_s` passed without it), or at once
-when the model is at least `ha_model_instant` sure. A later LM Studio answer re-decides it (see refresh).
+when the model is at least `ha_model_instant` sure. A later LM Studio answer re-decides it (see refresh),
+which changes the answer only if the model was unsure.
 """
 
 from __future__ import annotations
@@ -59,16 +62,14 @@ def event_type(species: str) -> str:
 
 
 def decide(model: dict | None, vlm: dict | None, model_min: float, vlm_min: float,
-           model_classes: list[str] | None = None) -> dict[str, Any]:
-    """model/vlm: {'species', 'confidence'} or None -> {'species', 'source', 'confidence', 'guess'}."""
-    # The model can only answer with species it was trained on; if LM Studio is confident about one it has
-    # never learned (e.g. the first cardinal), trust LM Studio rather than the model's forced choice.
-    if (vlm and model_classes is not None and (vlm.get("confidence") or 0) >= vlm_min
-            and vlm.get("species") not in model_classes):
-        return {"species": vlm["species"], "source": "lmstudio", "confidence": vlm["confidence"], "guess": None}
+           known: set[str] | None = None) -> dict[str, Any]:
+    """model/vlm: {'species', 'confidence'} or None -> {'species', 'source', 'confidence', 'guess'}.
+    known: the species list; an LM Studio name not on it (free text such as "Turkey Vulture" for a hand) is only
+    a guess. None = no list check."""
     if model and (model.get("confidence") or 0) >= model_min:
         return {"species": model["species"], "source": "model", "confidence": model["confidence"], "guess": None}
-    if vlm and (vlm.get("confidence") or 0) >= vlm_min:
+    if (vlm and (vlm.get("confidence") or 0) >= vlm_min
+            and (known is None or vlm.get("species") in known)):
         return {"species": vlm["species"], "source": "lmstudio", "confidence": vlm["confidence"], "guess": None}
     candidates = [c for c in (model, vlm) if c and c.get("species")]
     best = max(candidates, key=lambda c: c.get("confidence") or 0) if candidates else None
@@ -176,9 +177,8 @@ class Recognizer:
         v = self.db.one("SELECT quiet FROM visits WHERE trace_id=?", trace_id)
         if v and v["quiet"]:   # nothing moved in the clip
             return {"species": "Empty", "source": "motion", "confidence": 0.9, "guess": None}, model, vlm
-        row = self.db.one("SELECT classes FROM models WHERE active=1")
-        classes = json.loads(row["classes"]) if row else None
-        d = decide(model, vlm, self.s.ha_model_confidence, self.s.ha_vlm_confidence, classes)
+        known = {r["name"] for r in self.db.q("SELECT name FROM species")}
+        d = decide(model, vlm, self.s.ha_model_confidence, self.s.ha_vlm_confidence, known)
         if d["species"] == "Empty" and d["source"] == "model" and self.doubtful_empty(trace_id, d["confidence"]):
             d = {"species": UNCERTAIN, "source": "uncertain", "confidence": d["confidence"], "guess": "Empty"}
         return d, model, vlm

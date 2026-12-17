@@ -56,11 +56,11 @@ embed_worker = EmbedWorker(settings, db, embedder, detector=Detector() if settin
 collector.detector = embed_worker.detector
 health = DeepHealth(embed_worker.detector, embedder)
 trainer = Trainer(db, embed_worker, settings.data_dir / "models")
-recognizer = Recognizer(settings, db, collector.publish, canonical=lambda n: canonical(n, species_index()))
+recognizer = Recognizer(settings, db, collector.publish, canonical=lambda n: canonical_vlm(n, species_index()))
 retention = Retention(settings, db)
 triage = Triage(settings, db)
 weather = patterns.WeatherSampler(settings, db, settings.ha_api_url, settings.ha_token)
-bakeoff = Bakeoff(db, prelabeler.lm, prelabeler, settings.image_dir, lambda n: canonical(n, species_index()))
+bakeoff = Bakeoff(db, prelabeler.lm, prelabeler, settings.image_dir, lambda n: canonical_vlm(n, species_index()))
 if settings.ha_publish:
     collector.on_connected = recognizer.publish_discovery
     trainer.after_predict = lambda: recognizer.refresh()
@@ -179,6 +179,21 @@ def canonical(name: str | None, index: dict[str, str]) -> str | None:
     return index.get(name.strip().lower(), name.strip())
 
 
+VLM_QUALIFIERS = re.compile(r"^(?:(?:female|male|adult|juvenile|immature)\s+)+", re.IGNORECASE)
+
+
+def canonical_vlm(name: str | None, index: dict[str, str]) -> str | None:
+    """canonical() for LM Studio's free-text answers: "Female Northern Cardinal" is a Northern Cardinal, so its votes
+    count with the others. A leading sex or age word is dropped only when what is left is on the species list.
+    Labels a person types still go through the strict canonical()."""
+    if not name:
+        return name
+    cleaned = " ".join(name.split())
+    if cleaned.lower() in index:
+        return index[cleaned.lower()]
+    return index.get(VLM_QUALIFIERS.sub("", cleaned).lower(), cleaned)
+
+
 def about_links(names) -> dict[str, dict[str, str]]:
     """Where to read about each species: Wikipedia by scientific name (it redirects to the article), and Cornell's
     All About Birds for birds. Plain links: nothing is fetched from those sites until someone clicks."""
@@ -231,6 +246,9 @@ def visit_disagrees(trace_id: str, index: dict[str, str]) -> bool:
                                      WHERE s.trace_id=? AND s.source IN ('vlm','motion','model')
                                        AND (s.frame_id IS NULL OR f.rejected=0) ORDER BY s.id""", trace_id)]
     models = [s for s in sugg if s["source"] == "model"]
+    for s in sugg:
+        if s["source"] != "model":
+            s["species"] = canonical_vlm(s["species"], index)   # before the vote, so Female/Male votes add up
     cons = consensus([s for s in sugg if s["source"] != "model"])
     if cons:
         cons["species"] = canonical(cons["species"], index)
@@ -248,7 +266,7 @@ def visit_json(v, index: dict[str, str]) -> dict[str, Any]:
     sugg = [dict(s) for s in db.q("SELECT * FROM suggestions WHERE trace_id=? ORDER BY id", v["trace_id"])
             if s["frame_id"] is None or s["frame_id"] in active]
     for s in sugg:
-        s["species"] = canonical(s["species"], index)
+        s["species"] = canonical_vlm(s["species"], index)
         s.pop("raw", None)
     label = db.one("SELECT * FROM labels WHERE trace_id=?", v["trace_id"])
     cons = consensus([s for s in sugg if s["source"] in ("vlm", "motion")])
