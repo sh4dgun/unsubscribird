@@ -2,7 +2,7 @@
 # version must match app/wbs/__init__.py: tests/test_addon.py checks.
 name: un-subscribird (0.31.0 + Empty check, own data)
 description: "Your own bird ID for a Vicohome feeder camera. No Strings. Just Wings."
-version: "0.31.0-1"
+version: "0.31.0-2"
 slug: unsubscribird
 url: https://github.com/jbuck2005/unsubscribird
 arch:

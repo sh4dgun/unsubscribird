@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.31.0-2 (local build)
+
+* **Pre-label prompt names this feeder's birds.** LM Studio is told which bird species have a confirmed label
+  here and asked to choose from them, or say "Unknown bird". Before, it guessed freely (crows and vultures for a
+  backlit nuthatch). No confirmed species: the prompt is as before. Built from branch `dev/empty-miss` 506d0b5.
+
+## 0.31.0-1 (local build)
+
+* **Empty check.** A clip that moved and that the model calls Empty below *Call a moving clip Empty from*
+  (default 0.98), or with any detector box, waits in Uncertain instead of being filed.
+
 ## 0.31.0
 
 * **Clips from a Home Assistant on HTTPS.** The add-on always fetched clips from `http://homeassistant:8123`,
