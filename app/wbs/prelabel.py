@@ -23,11 +23,25 @@ LOG = logging.getLogger("unsub.prelabel")
 
 PROMPT = (
     "You are an expert ornithologist. This frame is from a bird-feeder camera in {region}. "
-    "Identify the animal(s) on or near the feeder. Reply with ONLY a JSON object: "
+    "{seen}Identify the animal(s) on or near the feeder. Reply with ONLY a JSON object: "
     '{{"bird_present": true|false, "count": int, "species": "common name or null", '
     '"scientific_name": "or null", "confidence": 0-1, "other_animal": "e.g. squirrel or null", '
     '"notes": "short reason"}}. If several species are visible, give the most prominent one and mention the others in notes.'
 )
+
+# Added when the feeder has confirmed species. On a 28-visit bench at one feeder (2026-12-16) it took
+# Qwen3-VL 8B from 8 to 12 right and stopped answers such as American Crow or Turkey Vulture.
+SEEN_HINT = (
+    "Birds seen at this feeder so far: {species}. Name the species from this list when it fits. "
+    "Give another common name only if the bird is clearly none of these; "
+    'if you can see a bird but cannot tell which, use "Unknown bird". '
+)
+
+
+def build_prompt(region: str, seen: list[str] | None = None) -> str:
+    """The pre-label prompt, with the feeder's confirmed species when there are any."""
+    hint = SEEN_HINT.format(species=", ".join(seen)) if seen else ""
+    return PROMPT.format(region=region, seen=hint)
 
 
 def parse_json(text: str) -> dict[str, Any] | None:
@@ -75,6 +89,7 @@ class LMStudio:
         self.s = settings
         self.http = requests.Session()
         self.status = "unknown"
+        self.seen_species = None        # callable() -> species confirmed at this feeder, for the prompt
 
     def pick_model(self) -> str | None:
         if not self.s.lmstudio_url:
@@ -105,7 +120,7 @@ class LMStudio:
 
     def ask(self, model: str, jpeg: bytes) -> tuple[dict[str, Any] | None, str]:
         body = {"model": model, "temperature": 0, "max_tokens": 2000, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": PROMPT.format(region=self.s.region)},
+            {"type": "text", "text": build_prompt(self.s.region, self.seen_species() if self.seen_species else None)},
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}}]}]}
         r = self.http.post(f"{self.s.lmstudio_url}/v1/chat/completions", json=body, timeout=300)
         r.raise_for_status()
@@ -117,10 +132,17 @@ class Prelabeler:
     def __init__(self, settings: Settings, db: DB) -> None:
         self.s, self.db = settings, db
         self.lm = LMStudio(settings)
+        self.lm.seen_species = self.seen_species
         self.stats = {"done": 0, "last_error": "", "seconds_per_frame": None}
         self.stop = threading.Event()
         self.paused = False             # set while a model comparison uses LM Studio
         self.after_visit = None         # callable(trace_id) once LM Studio has seen a visit, e.g. re-decide it
+
+    def seen_species(self) -> list[str]:
+        """Bird species with a person-confirmed label at this feeder, most visits first."""
+        rows = self.db.q("""SELECT species, COUNT(*) n FROM labels JOIN visits USING(trace_id)
+                            WHERE excluded=0 GROUP BY species ORDER BY n DESC, species""")
+        return [r["species"] for r in rows if r["species"] and r["species"] not in NON_BIRD_NAMES]
 
     def start(self) -> None:
         threading.Thread(target=self._loop, name="prelabel", daemon=True).start()
