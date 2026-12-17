@@ -1,0 +1,1321 @@
+"""Web UI + API, and the background collector / pre-labeller."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import shutil
+import threading
+import time
+from contextlib import asynccontextmanager
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import re
+from urllib.parse import quote
+
+from fastapi import FastAPI, Form, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import __version__, version_label
+from . import feederwatch
+from . import patterns
+from . import frames as framelib
+from .collector import Collector
+from .config import OLD_NAMES_USED, settings
+from .db import DB
+from .auth import COOKIE, MAX_AGE, Auth, RateLimit
+from .bakeoff import Bakeoff
+from .detect import Detector
+from .embed import EmbedWorker, Embedder
+from .health import DeepHealth
+from .prefs import Prefs
+from .prelabel import Prelabeler, consensus
+from .recognition import Recognizer
+from .retention import Retention
+from .triage import Triage
+from .train import Trainer
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+LOG = logging.getLogger("unsub")
+HERE = Path(__file__).parent
+
+db = DB(settings.db_path)
+prefs = Prefs(settings, db)
+collector = Collector(settings, db)
+prelabeler = Prelabeler(settings, db)
+embedder = Embedder(threads=settings.embed_threads)
+embed_worker = EmbedWorker(settings, db, embedder, detector=Detector() if settings.detect_enabled else None)
+collector.detector = embed_worker.detector
+health = DeepHealth(embed_worker.detector, embedder)
+trainer = Trainer(db, embed_worker, settings.data_dir / "models")
+recognizer = Recognizer(settings, db, collector.publish, canonical=lambda n: canonical_vlm(n, species_index()))
+retention = Retention(settings, db)
+triage = Triage(settings, db)
+weather = patterns.WeatherSampler(settings, db, settings.ha_api_url, settings.ha_token)
+bakeoff = Bakeoff(db, prelabeler.lm, prelabeler, settings.image_dir, lambda n: canonical_vlm(n, species_index()))
+if settings.ha_publish:
+    collector.on_connected = recognizer.publish_discovery
+    trainer.after_predict = lambda: recognizer.refresh()
+prelabeler.after_visit = recognizer.refresh   # Home Assistant may have heard before LM Studio answered
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.image_dir.mkdir(parents=True, exist_ok=True)
+    collector.start()
+    trim_existing_clips()
+    prelabeler.start()
+    retention.start()
+    triage.start()
+    if settings.embed_enabled:
+        embed_worker.start()
+    if settings.ha_publish:
+        recognizer.start()
+    if settings.embed_enabled:
+        trainer.start_scheduler(settings)
+    weather.start()
+    if OLD_NAMES_USED:
+        LOG.warning("Rename these settings in your .env (WBS_ is now UNSUB_; the old names still work for now): %s",
+                    ", ".join(sorted(OLD_NAMES_USED)))
+    LOG.info("%s %s started (images %s, db %s)", settings.site_name, version_label, settings.image_dir, settings.db_path)
+    yield
+    collector.stop.set()
+    prelabeler.stop.set()
+    embed_worker.stop.set()
+    recognizer.stop.set()
+    retention.stop.set()
+    triage.stop.set()
+    weather.stop.set()
+
+
+app = FastAPI(title="un-subscribird", version=__version__, lifespan=lifespan)
+auth = Auth(settings.data_dir)
+PREFIX = re.compile(r"(/[A-Za-z0-9_-]+)+")
+
+
+INGRESS_PEER = "172.30.32.2"   # Home Assistant's Supervisor: the only sender of Ingress requests
+
+
+def from_ingress(scope) -> bool:
+    """Opened from the Home Assistant sidebar, where HA has logged the person in already. The peer address is
+    the TCP connection's (uvicorn only trusts X-Forwarded-For from itself), so a header can't fake it."""
+    return settings.ingress and (scope.get("client") or ("",))[0] == INGRESS_PEER
+
+
+def base_path(request: Request) -> str:
+    """The prefix a reverse proxy serves us under (X-Forwarded-Prefix: /birds, or Ingress's X-Ingress-Path),
+    or "" when reached directly. The proxy strips it, so routes never see it: only links, redirects and the
+    cookie path use this."""
+    header = "x-ingress-path" if from_ingress(request.scope) else "x-forwarded-prefix"
+    prefix = request.headers.get(header, "").rstrip("/")
+    return prefix if PREFIX.fullmatch(prefix) else ""
+
+
+def logged_in(request: Request) -> bool:
+    return not auth.enabled or from_ingress(request.scope) or auth.valid(request.cookies.get(COOKIE))
+
+
+class HostCheck(TrustedHostMiddleware):
+    """Refuses unknown Host headers, except through Ingress: those carry whatever name the person uses for
+    Home Assistant, and only the Supervisor can send them."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket") and from_ingress(scope):
+            return await self.app(scope, receive, send)
+        await super().__call__(scope, receive, send)
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    """Settings (/admin) and the private API need a login; the kids' page, clips and pictures don't.
+    The path comes from the scope, what routing uses: request.url is rebuilt from the client's Host header."""
+    path = request.scope["path"]
+    if auth.is_public(path) or logged_in(request):
+        return await call_next(request)
+    if path.startswith("/api/"):
+        return JSONResponse({"detail": "login required"}, status_code=401)
+    target = path + (f"?{request.url.query}" if request.url.query else "")
+    return RedirectResponse(f"{base_path(request)}/login?next={quote(target)}", status_code=303)
+
+
+app.add_middleware(HostCheck, allowed_hosts=settings.allowed_hosts)   # outermost: runs before the login
+app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+templates = Jinja2Templates(directory=HERE / "templates",
+                            context_processors=[lambda request: {"base": base_path(request)}])
+templates.env.globals["cfg"] = settings   # the same object prefs updates, so saved changes show on the next page
+
+
+def static_version(static_dir: Path = HERE / "static") -> str:
+    """A short hash of every file under static/, for the ?v= on page assets. The version number alone is not
+    enough: a station that builds edge itself keeps the same version for many builds, and a phone kept the old
+    app.js (the Review page without the Count only box) because its URL never changed."""
+    h = hashlib.sha256()
+    for f in sorted(static_dir.rglob("*")):
+        if f.is_file():
+            h.update(f.relative_to(static_dir).as_posix().encode() + b"\0")
+            h.update(f.read_bytes())
+    return h.hexdigest()[:12]
+
+
+templates.env.globals["asset_v"] = static_version()
+
+
+# ---- helpers ------------------------------------------------------------------
+def species_index() -> dict[str, str]:
+    return {r["name"].lower(): r["name"] for r in db.q("SELECT name FROM species")}
+
+
+def canonical(name: str | None, index: dict[str, str]) -> str | None:
+    if not name:
+        return name
+    return index.get(name.strip().lower(), name.strip())
+
+
+VLM_QUALIFIERS = re.compile(r"^(?:(?:female|male|adult|juvenile|immature)\s+)+", re.IGNORECASE)
+
+
+def canonical_vlm(name: str | None, index: dict[str, str]) -> str | None:
+    """canonical() for LM Studio's free-text answers: "Female Northern Cardinal" is a Northern Cardinal, so its votes
+    count with the others. A leading sex or age word is dropped only when what is left is on the species list.
+    Labels a person types still go through the strict canonical()."""
+    if not name:
+        return name
+    cleaned = " ".join(name.split())
+    if cleaned.lower() in index:
+        return index[cleaned.lower()]
+    return index.get(VLM_QUALIFIERS.sub("", cleaned).lower(), cleaned)
+
+
+def about_links(names) -> dict[str, dict[str, str]]:
+    """Where to read about each species: Wikipedia by scientific name (it redirects to the article), and Cornell's
+    All About Birds for birds. Plain links: nothing is fetched from those sites until someone clicks."""
+    rows = {r["name"]: r for r in db.q("SELECT name, scientific, kind FROM species WHERE scientific != ''")}
+    out = {}
+    for n in names:
+        r = rows.get(n)
+        if not r or r["name"] == "Unknown bird":
+            continue
+        links = {"Wikipedia": f"https://en.wikipedia.org/wiki/{quote(r['scientific'].replace(' ', '_'))}"}
+        if r["kind"] == "bird":
+            links["All About Birds"] = f"https://www.allaboutbirds.org/guide/{quote(n.replace(' ', '_'))}"
+        out[n] = links
+    return out
+
+
+# What anyone on the network may see (visits v LEFT JOIN labels l). Unreviewed visits only with a named species
+# from the list: nothing filters people, so Uncertain, catch-alls and free text wait for a human.
+# A visit without a clip (the camera bridge could not fetch one) is still a visit: the home page shows its best
+# frame instead. Only the /clips route needs a clip.
+PUBLIC_VISIT = """v.excluded=0 AND COALESCE(l.species, v.rec_species) != 'Empty'
+                  AND (l.species IS NOT NULL OR (v.rec_species IN (SELECT name FROM species)
+                                                 AND v.rec_species NOT IN ('Other animal', 'Unknown bird')))"""
+
+
+def public_visit(trace_id: str) -> bool:
+    return db.one(f"SELECT 1 FROM visits v LEFT JOIN labels l USING(trace_id) WHERE v.trace_id=? AND {PUBLIC_VISIT}",
+                  trace_id) is not None
+
+
+def clip_basename(v, species: str | None) -> str:
+    """YYYYMMDD_HHMMSS_species-name (visit time, best known species) for naming a visit's clip."""
+    import re
+    from datetime import datetime
+    when = datetime.fromtimestamp(v["ts"]).strftime("%Y%m%d_%H%M%S")
+    sp = re.sub(r"[^a-z0-9]+", "-", (species or "unidentified").lower().replace("'", "")).strip("-") or "unidentified"
+    return f"{when}_{sp}"
+
+
+def disagreement(model: dict | None, cons: dict | None) -> bool:
+    """The trained model and LM Studio (or the motion check) name different things for this visit."""
+    return bool(model and cons and model.get("species") and cons.get("species")
+                and model["species"].strip().lower() != cons["species"].strip().lower())
+
+
+def visit_disagrees(trace_id: str, index: dict[str, str]) -> bool:
+    """disagreement() for one visit, with one query (the Disagree queue checks every unreviewed visit)."""
+    sugg = [dict(s) for s in db.q("""SELECT s.source, s.bird_present, s.species, s.confidence, s.other_animal
+                                     FROM suggestions s LEFT JOIN frames f ON f.id=s.frame_id
+                                     WHERE s.trace_id=? AND s.source IN ('vlm','motion','model')
+                                       AND (s.frame_id IS NULL OR f.rejected=0) ORDER BY s.id""", trace_id)]
+    models = [s for s in sugg if s["source"] == "model"]
+    for s in sugg:
+        if s["source"] != "model":
+            s["species"] = canonical_vlm(s["species"], index)   # before the vote, so Female/Male votes add up
+    cons = consensus([s for s in sugg if s["source"] != "model"])
+    if cons:
+        cons["species"] = canonical(cons["species"], index)
+    model = models[-1] if models else None
+    return disagreement(model and {**model, "species": canonical(model["species"], index)}, cons)
+
+
+def visit_json(v, index: dict[str, str]) -> dict[str, Any]:
+    frames = [dict(f) for f in db.q("""SELECT f.*, d.source det_source, d.label det_label, d.score det_score,
+                                              d.x1, d.y1, d.x2, d.y2 FROM frames f
+                                       LEFT JOIN detections d ON d.frame_id=f.id
+                                       WHERE f.trace_id=? AND f.rejected=0 ORDER BY f.kind DESC, f.t""",
+                                    v["trace_id"])]
+    active = {f["id"] for f in frames}
+    sugg = [dict(s) for s in db.q("SELECT * FROM suggestions WHERE trace_id=? ORDER BY id", v["trace_id"])
+            if s["frame_id"] is None or s["frame_id"] in active]
+    for s in sugg:
+        s["species"] = canonical_vlm(s["species"], index)
+        s.pop("raw", None)
+    label = db.one("SELECT * FROM labels WHERE trace_id=?", v["trace_id"])
+    cons = consensus([s for s in sugg if s["source"] in ("vlm", "motion")])
+    others = {s["source"]: s for s in sugg if s["source"] in ("bioclip", "model")}   # the latest of each
+    if cons:
+        cons["species"] = canonical(cons["species"], index)
+        cons["known"] = cons["species"].lower() in index
+    model_sugg = others.get("model")
+    check = db.one("""SELECT c.*, m.id model FROM label_checks c JOIN models m ON m.id=c.model_id AND m.active=1
+                      WHERE c.trace_id=?""", v["trace_id"])
+    # The clip's name follows the best "detection": your label > recognised result > LM Studio's suggestion.
+    named = (label["species"] if label else None) or \
+        (v["rec_species"] if v["rec_species"] not in (None, "Uncertain") else None) or (cons or {}).get("species")
+    clip_name = clip_basename(v, named) + ".mp4" if v["clip"] else None
+    return {**dict(v), "check": dict(check) if check else None, "clip_name": clip_name,
+            "clip_href": f"/clips/{v['trace_id']}/{clip_name}" if clip_name else None,
+            "frames": frames, "suggestions": [s for s in sugg if s["source"] in ("vlm", "motion")],
+            "consensus": cons, "bioclip": others.get("bioclip"), "model": others.get("model"),
+            "disagree": disagreement(model_sugg, cons),
+            "label": ({**dict(label), "frame_ids": json.loads(label["frame_ids"]),
+                       "frame_species": json.loads(label["frame_species"] or "{}"),
+                       "also": json.loads(label["also"] or "[]"),
+                       "also_seen": json.loads(label["also_seen"] or "[]")} if label else None)}
+
+
+def review_json(v, index: dict[str, str]) -> dict[str, Any]:
+    """visit_json plus "best": the combined guess Home Assistant would get now (model and LM Studio together,
+    see recognition.decide), worked out live for an unlabelled visit. When that is Uncertain, its likelier half."""
+    out = visit_json(v, index)
+    best = None
+    if not out["label"]:
+        d = recognizer.decide_visit(v["trace_id"])[0]
+        name = canonical(d["guess"] if d["source"] == "uncertain" else d["species"], index)
+        if name:
+            best = {"species": name, "source": d["source"], "confidence": d["confidence"]}
+    return {**out, "best": best}
+
+
+# ---- pages ----------------------------------------------------------------------
+def _page(request: Request, template: str, page: str):
+    return templates.TemplateResponse(request, template, {"version": version_label, "page": page})
+
+
+@app.get("/healthz")
+def healthz(deep: bool = False):
+    """200 when the app is up. With ?deep=1, also runs OWL-ViT and BioCLIP 2 on a built-in frame (cached for a
+    minute) and answers 503 if either fails, so a deploy script can roll back a broken image. No login: it shows
+    only the version and which checks passed."""
+    body: dict[str, Any] = {"ok": True, "version": version_label}
+    if not deep:
+        return body
+    body.update(health.check())
+    return JSONResponse(body, status_code=200 if body["ok"] else 503)
+
+
+@app.get("/", response_class=HTMLResponse)
+def page_home(request: Request, visit: str | None = None):
+    """The kids' page: today's bird clips. Old review links (/?visit=...) go to Settings."""
+    if visit:
+        return RedirectResponse(f"{base_path(request)}/admin?visit={quote(visit)}", status_code=303)
+    return templates.TemplateResponse(request, "home.html", {"version": version_label, "page": "home"})
+
+
+@app.get("/gallery")
+def old_gallery(request: Request):
+    """Home Assistant's "Recently seen" photos link here: show that bird on the kids' page."""
+    query = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(f"{base_path(request)}/{query}", status_code=303)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def page_review(request: Request):
+    return _page(request, "review.html", "review")
+
+
+@app.get("/admin/dataset", response_class=HTMLResponse)
+def page_dataset(request: Request):
+    return _page(request, "dataset.html", "dataset")
+
+
+@app.get("/admin/model", response_class=HTMLResponse)
+def page_model(request: Request):
+    return _page(request, "model.html", "model")
+
+
+@app.get("/admin/gallery", response_class=HTMLResponse)
+def page_gallery(request: Request):
+    return _page(request, "gallery.html", "gallery")
+
+
+@app.get("/admin/settings", response_class=HTMLResponse)
+def page_settings(request: Request):
+    return _page(request, "settings.html", "settings")
+
+
+@app.get("/api/settings")
+def api_settings():
+    return {"prefs": prefs.describe()}
+
+
+@app.put("/api/settings")
+def api_settings_save(changes: dict[str, Any]):
+    try:
+        prefs.save(changes)
+    except ValueError as err:
+        raise HTTPException(400, str(err))
+    return {"prefs": prefs.describe()}
+
+
+@app.get("/admin/patterns", response_class=HTMLResponse)
+def page_patterns(request: Request):
+    return _page(request, "patterns.html", "patterns")
+
+
+@app.get("/admin/status", response_class=HTMLResponse)
+def page_status(request: Request):
+    return _page(request, "status.html", "status")
+
+
+def _to_admin(page: str):
+    def go(request: Request):
+        return RedirectResponse(f"{base_path(request)}/admin/{page}", status_code=303)
+    return go
+
+
+for _old in ("dataset", "model", "status"):
+    app.add_api_route(f"/{_old}", _to_admin(_old), methods=["GET"], include_in_schema=False)
+
+
+def safe_next(target: str) -> str:
+    """Where to go after logging in: a path on this site only. "//host" and "/\\host" (browsers read a backslash
+    as a slash) would leave the site, so anything with a backslash, a control character or a second leading slash
+    goes to /admin instead."""
+    if (target.startswith("/") and not target.startswith("//") and "\\" not in target
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in target)):
+        return target
+    return "/admin"
+
+
+login_limit = RateLimit(10, 300)   # wrong passwords per client address in 5 minutes
+flag_limit = RateLimit(30, 3600)   # "Wrong bird?" flags per client address in an hour
+
+
+@app.get("/login", response_class=HTMLResponse)
+def page_login(request: Request, next: str = "/admin"):
+    return templates.TemplateResponse(request, "login.html", {"version": version_label, "page": "login",
+                                                              "next": next, "error": None,
+                                                              "configured": bool(auth.password)})
+
+
+@app.post("/login", response_class=HTMLResponse)
+def do_login(request: Request, password: str = Form(""), next: str = Form("/admin")):
+    target = safe_next(next)
+    client = (request.scope.get("client") or ("",))[0]
+    if login_limit.blocked(client):
+        return templates.TemplateResponse(request, "login.html", {"version": version_label, "page": "login",
+                                                                  "next": target, "error": "Too many tries. Wait a few minutes.",
+                                                                  "configured": bool(auth.password)}, status_code=429)
+    if auth.check_password(password):
+        login_limit.clear(client)
+        r = RedirectResponse(base_path(request) + target, status_code=303)
+        # Secure when the browser came over HTTPS (directly or through a proxy). Plain HTTP logins still work on a LAN.
+        https = "https" in (request.scope["scheme"], request.headers.get("x-forwarded-proto"))
+        r.set_cookie(COOKIE, auth.make_cookie(), max_age=MAX_AGE, httponly=True, samesite="lax", secure=https,
+                     path=base_path(request) or "/")
+        return r
+    login_limit.hit(client)
+    return templates.TemplateResponse(request, "login.html", {"version": version_label, "page": "login",
+                                                              "next": target, "error": "That isn't the password.",
+                                                              "configured": bool(auth.password)}, status_code=401)
+
+
+@app.get("/logout")
+def logout(request: Request):
+    base = base_path(request)
+    r = RedirectResponse(f"{base}/", status_code=303)
+    r.delete_cookie(COOKIE)
+    if base:
+        r.delete_cookie(COOKIE, path=base)
+    return r
+
+
+@app.get("/api/public/day")
+def api_public_day(day: str | None = None, species: str | None = None):
+    """The kids' page: a day's public visits (PUBLIC_VISIT), newest first."""
+    from datetime import date, datetime, timedelta
+    from .recognition import day_colours
+    try:
+        d = date.fromisoformat(day) if day else datetime.now().date()
+    except ValueError:
+        raise HTTPException(400, "day must be YYYY-MM-DD")
+    start = datetime(d.year, d.month, d.day).astimezone().timestamp()
+    end = (datetime(d.year, d.month, d.day) + timedelta(days=1)).astimezone().timestamp()
+    rows = db.q(f"""SELECT v.*, COALESCE(l.species, v.rec_species) shown, l.also FROM visits v
+                    LEFT JOIN labels l USING(trace_id)
+                    WHERE v.ts >= ? AND v.ts < ? AND {PUBLIC_VISIT}
+                    ORDER BY v.ts""", start, end)
+    also = {r["trace_id"]: [s for s in json.loads(r["also"] or "[]") if s != r["shown"]] for r in rows}
+    colours = day_colours([s for r in rows for s in [r["shown"], *also[r["trace_id"]]]])
+    out, counts = [], {}
+    for r in rows:
+        name = "Mystery bird" if r["shown"] in ("Uncertain", "Unknown bird") else r["shown"]
+        for s in [name, *also[r["trace_id"]]]:   # a mixed visit counts for each species in it
+            counts[s] = counts.get(s, 0) + 1
+        if species and species != name and species not in also[r["trace_id"]]:
+            continue
+        tile = species or name   # filtered by its second species: show and picture that one
+        posters = {}
+        for s in [name, *also[r["trace_id"]]]:   # each species' own frame, for the chip it is found by
+            f = recognizer.best_frame(r["trace_id"], s if s != "Mystery bird" else None)
+            posters[s] = f"/img/{f['thumb'] or f['path']}" if f else None
+        clip = clip_basename(r, None if name == "Mystery bird" else name) + ".mp4" if r["clip"] else None
+        out.append({"trace_id": r["trace_id"], "ts": r["ts"], "species": tile,
+                    "also": [s for s in [name, *also[r["trace_id"]]] if s != tile],
+                    "dot": colours.get(r["shown"] if tile == name else tile, ""),
+                    "clip": clip and f"/clips/{r['trace_id']}/{clip}", "poster": posters.get(tile), "posters": posters})
+    out.reverse()   # newest first
+    return {"day": d.isoformat(), "today": d == datetime.now().date(), "species": species,
+            "weather": patterns.current(db) if d == datetime.now().date() else None,
+            "counts": dict(sorted(counts.items(), key=lambda kv: -kv[1])), "visits": out, "about": about_links(counts),
+            "dots": {("Mystery bird" if s in ("Uncertain", "Unknown bird") else s): c for s, c in colours.items()}}
+
+
+@app.get("/collection", response_class=HTMLResponse)
+def page_collection(request: Request):
+    """The kids' collection book: every bird found this year, and the ones still to find."""
+    return templates.TemplateResponse(request, "collection.html", {"version": version_label, "page": "collection",
+                                                                   "admin": logged_in(request)})
+
+
+def portrait_url(trace_id: str, species: str, pick: int | None = None) -> str:
+    """The collection book's picture of `species` from a visit; `pick` (the chosen frame) changes the address, so a
+    browser that cached the old picture fetches the new one."""
+    return f"/api/public/portrait/{quote(trace_id)}?species={quote(species)}" + (f"&pick={pick}" if pick else "")
+
+
+@app.get("/api/public/collection")
+def api_public_collection(year: int | None = None):
+    """Bird species with a public visit in `year` (default this year): first seen, visits, the visit with the
+    best portrait. Plus the active birds on the species list not found yet."""
+    from datetime import datetime
+    year = year or datetime.now().year
+    if not 2000 <= year <= 2100:
+        raise HTTPException(400, "bad year")
+    start, end = datetime(year, 1, 1).astimezone().timestamp(), datetime(year + 1, 1, 1).astimezone().timestamp()
+    birds = {r["name"]: r for r in db.q("SELECT name, scientific, active FROM species WHERE kind='bird'")
+             if r["name"] != "Unknown bird"}
+    rows = db.q(f"""SELECT v.trace_id, v.ts, v.rec_conf, COALESCE(l.species, v.rec_species) shown, l.species labelled,
+                           l.also FROM visits v LEFT JOIN labels l USING(trace_id)
+                    WHERE v.ts >= ? AND v.ts < ? AND {PUBLIC_VISIT} ORDER BY v.ts""", start, end)
+    found: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        for sp in [r["shown"], *[s for s in json.loads(r["also"] or "[]") if s != r["shown"]]]:
+            if sp not in birds:
+                continue
+            # The portrait: a visit that is mainly this bird (an Also seen one may not show it best); then one you
+            # labelled; then the surest; then the latest.
+            rank = (sp == r["shown"], r["labelled"] is not None, r["rec_conf"] or 0, r["ts"])
+            it = found.setdefault(sp, {"species": sp, "first": r["ts"], "visits": 0, "rank": None})
+            it["visits"] += 1
+            it.setdefault("traces", set()).add(r["trace_id"])
+            if it["rank"] is None or rank > it["rank"]:
+                it.update(rank=rank, portrait=portrait_url(r["trace_id"], sp))
+    for sp, it in found.items():   # a picture a person chose wins, when its visit counts for this year
+        chosen = recognizer.chosen_frame(sp)
+        it["chosen"] = bool(chosen and chosen["trace_id"] in it["traces"])
+        if it["chosen"]:
+            it["portrait"] = portrait_url(chosen["trace_id"], sp, chosen["id"])
+    first_ts = db.one("SELECT MIN(ts) t FROM visits")["t"]
+    return {"year": year, "first_year": datetime.fromtimestamp(first_ts).year if first_ts else year,
+            "found": sorted(({k: v for k, v in it.items() if k not in ("rank", "traces")} for it in found.values()),
+                            key=lambda x: x["first"]),
+            "to_find": sorted(n for n, r in birds.items() if r["active"] and n not in found)}
+
+
+@app.get("/api/public/species")
+def api_public_species():
+    """The species list for the kids' "Wrong bird?" picker: names and the season only. No visit counts, notes or
+    labels, since the page needs no login."""
+    from datetime import datetime
+    from .species import SEASON_WORDS, season_level
+    month = datetime.now().month
+    out = []
+    for r in db.q("SELECT name, scientific, kind FROM species ORDER BY kind DESC, name"):
+        lvl = season_level(r["name"], month)
+        out.append({"name": r["name"], "scientific": r["scientific"] or "", "kind": r["kind"], "season": lvl,
+                    "season_text": SEASON_WORDS.get(lvl) if lvl is not None else None})
+    return out
+
+
+class FlagIn(BaseModel):
+    note: str = ""
+
+
+@app.post("/api/public/flag/{trace_id}")
+def api_public_flag(request: Request, trace_id: str, body: FlagIn):
+    """"Wrong bird?" from the home page: the visit goes into Review's Flagged queue until someone labels it.
+    Only visits the home page shows; the note is plain text, kept short."""
+    if not public_visit(trace_id):
+        raise HTTPException(404, "not found")
+    client = (request.scope.get("client") or ("",))[0]
+    if flag_limit.blocked(client):
+        raise HTTPException(429, "too many flags, try again later")
+    flag_limit.hit(client)
+    note = " ".join(body.note.split())[:80]
+    db.set_visit(trace_id, flagged=time.time(), flag_note=note or None)
+    return {"ok": True}
+
+
+@app.get("/api/public/species-card")
+def api_public_species_card(species: str):
+    """The trading card for a species on the home page: its stats from public visits only (the same visits the
+    home page shows), its best portrait, and where to read about it."""
+    from collections import Counter
+    from datetime import datetime, timedelta
+    sp = db.one("SELECT name, scientific, kind, note FROM species WHERE name=?", species)
+    if not sp or sp["name"] in ("Empty", "Uncertain", "Unknown bird", "Other animal"):
+        raise HTTPException(404, "not found")
+    rows = db.q(f"""SELECT v.trace_id, v.ts, v.rec_conf, COALESCE(l.species, v.rec_species) shown, l.species labelled,
+                           l.count, l.also FROM visits v LEFT JOIN labels l USING(trace_id)
+                    WHERE {PUBLIC_VISIT} ORDER BY v.ts""")
+    mine = [r for r in rows if r["shown"] == species or species in json.loads(r["also"] or "[]")]
+    now = datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    year_start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    this_year = [r for r in mine if r["ts"] >= year_start]
+    days = {datetime.fromtimestamp(r["ts"]).date() for r in mine}
+    streak, d = 0, midnight.date()
+    if d not in days:            # no visit yet today: a streak up to yesterday still counts
+        d -= timedelta(days=1)
+    while d in days:
+        streak, d = streak + 1, d - timedelta(days=1)
+    hours = Counter(datetime.fromtimestamp(r["ts"]).hour for r in mine if r["ts"] >= now.timestamp() - 90 * 86400)
+    most = max([r["count"] or 1 for r in mine if r["shown"] == species] or [0])
+    vlm = db.one(f"""SELECT MAX(s.count) n FROM suggestions s JOIN visits v USING(trace_id) LEFT JOIN labels l USING(trace_id)
+                     WHERE {PUBLIC_VISIT} AND s.source='vlm' AND s.bird_present=1 AND LOWER(s.species)=LOWER(?)
+                       AND l.count IS NULL""", species)
+    most = max(most, min(vlm["n"] or 0, 20))
+    totals = Counter()
+    for r in rows:
+        if r["ts"] >= year_start:
+            for s in {r["shown"], *json.loads(r["also"] or "[]")}:
+                totals[s] += 1
+    birds = {n["name"] for n in db.q("SELECT name FROM species WHERE kind=?", sp["kind"])}
+    ranked = [s for s, _ in totals.most_common() if s in birds]
+    best = max(mine, key=lambda r: (r["shown"] == species, r["labelled"] is not None, r["rec_conf"] or 0, r["ts"]),
+               default=None)
+    chosen = recognizer.chosen_frame(species)
+    if chosen and any(r["trace_id"] == chosen["trace_id"] for r in mine):   # the picture a person chose
+        portrait = portrait_url(chosen["trace_id"], species, chosen["id"])
+    else:
+        portrait = portrait_url(best["trace_id"], species) if best else None
+    stat = lambda rs: len(rs)   # noqa: E731
+    from .facts import FACTS
+    return {"species": species, "scientific": sp["scientific"] or "", "kind": sp["kind"], "note": sp["note"] or "",
+            "facts": FACTS.get(species, []),
+            "portrait": portrait,
+            "about": about_links([species]).get(species, {}),
+            "today": stat([r for r in mine if r["ts"] >= midnight.timestamp()]),
+            "week": stat([r for r in mine if r["ts"] >= now.timestamp() - 7 * 86400]),
+            "year": stat(this_year), "all_time": stat(mine),
+            "first_seen": mine[0]["ts"] if mine else None, "last_seen": mine[-1]["ts"] if mine else None,
+            "days_this_year": len({datetime.fromtimestamp(r["ts"]).date() for r in this_year}),
+            "streak": streak, "busiest_hour": hours.most_common(1)[0][0] if hours else None,
+            "most_at_once": most or None,
+            "rank": ranked.index(species) + 1 if species in ranked else None, "ranked": len(ranked)}
+
+
+@lru_cache(maxsize=128)   # ~60 kB each
+def _portrait(trace_id: str, species: str) -> bytes | None:
+    return recognizer.portrait(trace_id, species)
+
+
+@app.get("/api/public/portrait/{trace_id}")
+def api_public_portrait(trace_id: str, species: str = "", pick: int = 0):
+    """A square crop of the bird from a public visit's best frame (the collection book's pictures). `pick` only
+    keeps browsers from showing a cached picture after a person chooses another one."""
+    if not public_visit(trace_id):
+        raise HTTPException(404, "not found")
+    try:
+        jpeg = _portrait(trace_id, species)
+    except (OSError, ValueError):
+        jpeg = None
+    if not jpeg:
+        raise HTTPException(404, "no picture")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+class PortraitIn(BaseModel):
+    species: str
+    frame_id: int | None = None   # None: back to the automatic picture
+
+
+def portrait_frames(species: str, year: int | None = None) -> list[Any]:
+    """Frames that may be `species`' picture: kept frames of public visits it is in (in `year`, if given), never
+    a frame a person marked as another species. Newest visits first, best frames first within a visit."""
+    from datetime import datetime
+    args: list[Any] = [species, species]
+    when = ""
+    if year:
+        when = " AND v.ts >= ? AND v.ts < ?"
+        args += [datetime(year, 1, 1).astimezone().timestamp(), datetime(year + 1, 1, 1).astimezone().timestamp()]
+    visits = db.q(f"""SELECT v.trace_id, v.ts FROM visits v LEFT JOIN labels l USING(trace_id)
+                      WHERE {PUBLIC_VISIT} AND (COALESCE(l.species, v.rec_species) = ?
+                        OR EXISTS (SELECT 1 FROM json_each(COALESCE(l.also, '[]')) WHERE value = ?)){when}
+                      ORDER BY v.ts DESC LIMIT 60""", *args)
+    out = []
+    for v in visits:
+        _, others = recognizer.species_frames(v["trace_id"], species)
+        for f in db.q("""SELECT * FROM frames WHERE trace_id=? AND rejected=0
+                         ORDER BY (kind='clip') DESC, score DESC, t""", v["trace_id"]):
+            if f["id"] not in others:
+                out.append((v, f))
+    return out
+
+
+def portrait_frame_ok(species: str, frame_id: int) -> bool:
+    """Can this frame be `species`' picture? A kept frame of a public visit the species is in, not one a person
+    marked as another species."""
+    f = db.one(f"""SELECT f.trace_id FROM frames f JOIN visits v USING(trace_id) LEFT JOIN labels l USING(trace_id)
+                   WHERE f.id=? AND f.rejected=0 AND {PUBLIC_VISIT} AND (COALESCE(l.species, v.rec_species) = ?
+                     OR EXISTS (SELECT 1 FROM json_each(COALESCE(l.also, '[]')) WHERE value = ?))""",
+               frame_id, species, species)
+    return bool(f) and frame_id not in recognizer.species_frames(f["trace_id"], species)[1]
+
+
+@app.get("/api/species-portrait")
+def api_species_portrait(species: str, year: int | None = None):
+    """For the collection book's 🖼: the frames a person can choose as the species' picture (up to 300)."""
+    if not db.one("SELECT 1 FROM species WHERE name=?", species):
+        raise HTTPException(404, "unknown species")
+    chosen = recognizer.chosen_frame(species)
+    frames = [{"id": f["id"], "trace_id": v["trace_id"], "ts": v["ts"], "thumb": f"/img/{f['thumb'] or f['path']}"}
+              for v, f in portrait_frames(species, year)[:300]]
+    return {"species": species, "chosen": chosen["id"] if chosen else None, "frames": frames}
+
+
+@app.post("/api/species-portrait")
+def api_set_species_portrait(body: PortraitIn):
+    """Choose the frame shown as a species' picture (collection book, species card), or go back to automatic.
+    Only a frame of a public visit the species is in."""
+    if not db.one("SELECT 1 FROM species WHERE name=?", body.species):
+        raise HTTPException(404, "unknown species")
+    if body.frame_id is not None and not portrait_frame_ok(body.species, body.frame_id):
+        raise HTTPException(400, "that frame isn't a picture of this bird")
+    with db.tx() as c:
+        c.execute("UPDATE species SET portrait_frame=? WHERE name=?", (body.frame_id, body.species))
+    _portrait.cache_clear()
+    return {"ok": True, "chosen": body.frame_id}
+
+
+# ---- API ------------------------------------------------------------------------
+# Cross-check of confirmed labels by the active model (out-of-fold, so it never saw the visit):
+# doubtful = it disagrees, or gives the user's label under 60 %. Hidden once checked after that model.
+DOUBTFUL = """l.trace_id IS NOT NULL AND v.excluded=0 AND l.train=1 AND c.trace_id IS NOT NULL
+              AND (c.predicted != l.species OR c.p_label < 0.6)
+              AND (l.checked IS NULL OR l.checked < m.created)"""
+NOT_FILED = "COALESCE(v.triage, '') != 'filed'"   # sure Empty visits skip To review (triage.py)
+QUEUES = {
+    "review": f"v.status='prelabelled' AND l.trace_id IS NULL AND v.excluded=0 AND {NOT_FILED}",
+    "uncertain": f"v.rec_source='uncertain' AND l.trace_id IS NULL AND v.excluded=0 AND {NOT_FILED}",
+    "check": DOUBTFUL,
+    # To review, narrowed in Python to visits where the model and LM Studio disagree (see visit_disagrees).
+    "disagree": f"v.status='prelabelled' AND l.trace_id IS NULL AND v.excluded=0 AND {NOT_FILED}",
+    "filed": "v.triage='filed' AND l.trace_id IS NULL AND v.excluded=0",
+    "waiting": "v.status IN ('new','frames') AND l.trace_id IS NULL AND v.excluded=0",
+    "labelled": "l.trace_id IS NOT NULL AND v.excluded=0",
+    "excluded": "v.excluded=1",
+    # Someone on the home page said "Wrong bird?". Labelled visits too: a confirmed label can be wrong.
+    "flagged": "v.flagged IS NOT NULL AND v.excluded=0",
+    "failed": "v.status='failed' AND v.excluded=0",
+    "all": "1=1",
+}
+CHECK_JOIN = """LEFT JOIN models m ON m.active=1
+                LEFT JOIN label_checks c ON c.model_id=m.id AND c.trace_id=v.trace_id"""
+
+
+@app.get("/api/visits")
+def api_visits(queue: str = "review", limit: int = 20, offset: int = 0, species: str | None = None):
+    where = QUEUES.get(queue)
+    if where is None:
+        raise HTTPException(400, "unknown queue")
+    args: list[Any] = []
+    if species:
+        where += " AND l.species=?"
+        args.append(species)
+    index = species_index()
+    if queue == "disagree":   # needs the consensus, which is worked out in Python: filter, then page
+        ids = [r["trace_id"] for r in db.q(f"""SELECT v.trace_id FROM visits v LEFT JOIN labels l USING(trace_id)
+                                               WHERE {where} ORDER BY v.ts DESC""", *args)
+               if visit_disagrees(r["trace_id"], index)]
+        page = ids[offset:offset + min(limit, 100)]
+        rows = [db.one("SELECT * FROM visits WHERE trace_id=?", t) for t in page]
+        return {"total": len(ids), "visits": [review_json(v, index) for v in rows if v]}
+    total = db.one(f"SELECT COUNT(*) n FROM visits v LEFT JOIN labels l USING(trace_id) {CHECK_JOIN} WHERE {where}",
+                   *args)["n"]
+    order = ("c.p_label ASC, v.ts DESC" if queue == "check" else "v.flagged DESC" if queue == "flagged"
+             else "(v.rec_source='uncertain') DESC, v.ts DESC")
+    rows = db.q(f"""SELECT v.* FROM visits v LEFT JOIN labels l USING(trace_id) {CHECK_JOIN} WHERE {where}
+                    ORDER BY {order} LIMIT ? OFFSET ?""", *args, min(limit, 100), offset)
+    return {"total": total, "visits": [review_json(v, index) for v in rows]}
+
+
+@app.get("/api/visits/{trace_id}")
+def api_visit(trace_id: str):
+    v = db.one("SELECT * FROM visits WHERE trace_id=?", trace_id)
+    if not v:
+        raise HTTPException(404)
+    return review_json(v, species_index())
+
+
+class LabelIn(BaseModel):
+    species: str
+    frame_ids: list[int]
+    count: int | None = None
+    # Mixed visits: frames (from frame_ids) showing something other than `species`, e.g. {123: "Squirrel"}.
+    frame_species: dict[int, str] = {}
+    # Other species in the visit without a frame of their own (two birds in one frame). Not training data.
+    also_seen: list[str] = []
+    # False: count only. The species and count go into counts and eBird; the frames never train the model.
+    train: bool = True
+
+
+def save_label(trace_id: str, body: LabelIn, index: dict[str, str]) -> dict[str, Any]:
+    """Validate and store one confirmed label. Raises HTTPException on bad input."""
+    v = db.one("SELECT * FROM visits WHERE trace_id=?", trace_id)
+    if not v:
+        raise HTTPException(404, "visit not found")
+    name = canonical(body.species, index)
+    if not name or name.lower() not in index:
+        raise HTTPException(400, f"'{body.species}' is not in the species list (add it on the Dataset page first)")
+    if body.count is not None and not 1 <= body.count <= 99:
+        raise HTTPException(400, "how many must be 1 to 99")
+    valid = {r["id"] for r in db.q("SELECT id FROM frames WHERE trace_id=? AND rejected=0", trace_id)}
+    frame_ids = [i for i in body.frame_ids if i in valid]
+    if not frame_ids and body.train:
+        raise HTTPException(400, "pick at least one frame (or tick Count only)")
+    per_frame = {}
+    for fid, sp in body.frame_species.items():
+        if fid not in frame_ids:
+            continue                      # an unticked frame isn't training data, so its species doesn't matter
+        other = canonical(sp, index)
+        if not other or other.lower() not in index:
+            raise HTTPException(400, f"frame {fid}: '{sp}' is not in the species list")
+        if other != name:
+            per_frame[fid] = other
+    if per_frame and len(per_frame) == len(frame_ids):
+        raise HTTPException(400, f"every frame is set to another species: none shows {name}")
+    seen = set()
+    for sp in body.also_seen:
+        other = canonical(sp, index)
+        if not other or other.lower() not in index:
+            raise HTTPException(400, f"also seen: '{sp}' is not in the species list")
+        if other not in (name, "Empty"):
+            seen.add(other)
+    cons = visit_json(v, index)["consensus"]
+    source = "confirmed" if cons and cons["species"] == name else "corrected"
+    db.set_label(trace_id, name, frame_ids, body.count, source, per_frame, sorted(seen), train=body.train)
+    db.set_visit(trace_id, flagged=None, flag_note=None)     # a person has looked: the flag is answered
+    also = sorted({s for s in per_frame.values() if s != "Empty"} | seen)
+    vj = visit_json(v, index)   # the clip's name follows the new label
+    return {"ok": True, "species": name, "source": source, "frame_species": per_frame, "also": also, "train": body.train,
+            "also_seen": sorted(seen), "clip_name": vj["clip_name"], "clip_href": vj["clip_href"]}
+
+
+def ha_refresh(trace_id: str) -> None:
+    if settings.ha_publish:
+        try:
+            recognizer.refresh(trace_id)
+        except Exception as err:  # never fail a label save because of MQTT
+            LOG.warning("HA refresh after label change failed: %s", err)
+
+
+@app.post("/api/visits/{trace_id}/label")
+def api_label(trace_id: str, body: LabelIn):
+    out = save_label(trace_id, body, species_index())
+    ha_refresh(trace_id)
+    return out
+
+
+class BatchItem(LabelIn):
+    trace_id: str
+
+
+@app.post("/api/labels/batch")
+def api_label_batch(items: list[BatchItem]):
+    """Confirm many visits at once; each item is validated on its own (one bad item doesn't stop the rest)."""
+    if len(items) > 500:
+        raise HTTPException(400, "at most 500 visits per batch")
+    index = species_index()
+    results = []
+    for it in items:
+        try:
+            results.append({"trace_id": it.trace_id, **save_label(it.trace_id, it, index)})
+            ha_refresh(it.trace_id)
+        except HTTPException as err:
+            results.append({"trace_id": it.trace_id, "ok": False, "error": err.detail})
+    return {"saved": sum(r["ok"] for r in results), "failed": sum(not r["ok"] for r in results), "results": results}
+
+
+class ExcludeIn(BaseModel):
+    excluded: bool = True
+
+
+@app.post("/api/visits/{trace_id}/exclude")
+def api_exclude(trace_id: str, body: ExcludeIn):
+    """Keep a visit (and its label) out of everything: training, counts, eBird and the review queues; reversible.
+    To count a visit without training on it, label it with train=False instead."""
+    if not db.one("SELECT 1 FROM visits WHERE trace_id=?", trace_id):
+        raise HTTPException(404)
+    db.set_visit(trace_id, excluded=int(body.excluded))
+    return {"ok": True, "excluded": body.excluded}
+
+
+@app.post("/api/visits/{trace_id}/unfile")
+def api_unfile(trace_id: str):
+    """A filed Empty visit goes back to To review, and is never filed again."""
+    with db.tx() as c:
+        n = c.execute("UPDATE visits SET triage='kept', triaged=? WHERE trace_id=? AND triage='filed'",
+                      (time.time(), trace_id)).rowcount
+    if not n:
+        raise HTTPException(404, "visit isn't filed")
+    return {"ok": True}
+
+
+@app.post("/api/visits/{trace_id}/keep")
+def api_keep(trace_id: str):
+    """The person looked at a doubtful label and it is right: hide it from Check labels until the next model."""
+    with db.tx() as c:
+        n = c.execute("UPDATE labels SET checked=? WHERE trace_id=?", (time.time(), trace_id)).rowcount
+    if not n:
+        raise HTTPException(404, "visit has no label")
+    return {"ok": True}
+
+
+class GrabIn(BaseModel):
+    t: float | None = None      # seconds into the clip: take the frame at exactly this moment
+    step: float | None = None   # seconds from the rejected frame (e.g. -1 or +0.2): a nudge back or forward
+
+
+def _visit_clip(trace_id: str) -> tuple[dict, Path]:
+    v = db.one("SELECT * FROM visits WHERE trace_id=?", trace_id)
+    if not v:
+        raise HTTPException(404, "visit not found")
+    if not v["clip"] or not (settings.image_dir / v["clip"]).exists():
+        raise HTTPException(409, "this visit has no clip to take another frame from")
+    return v, settings.image_dir / v["clip"]
+
+
+def _cut_frame(v: dict, clip: Path, t: float, width: int | None, height: int | None,
+               step_from: float | None = None) -> int:
+    """Cut the clip's frame at t (clamped into the clip) and add it to the visit. Refuses a moment that already
+    has a frame shown, so two cards never point at the same picture."""
+    # Down to 1/100 s, rounded down: ffmpeg cuts the first frame at or after t, so the frame the player showed
+    # (its own start time) stays the one cut. Never past the last frame's start, where ffmpeg finds no frame.
+    t = math.floor(min(max(0.0, t), framelib.last_frame_time(clip)) * 100 + 1e-6) / 100
+    shown = db.q("SELECT t FROM frames WHERE trace_id=? AND kind='clip' AND rejected=0 AND t IS NOT NULL",
+                 v["trace_id"])
+    if step_from is not None and abs(t - step_from) < 0.005:
+        raise HTTPException(409, "that is this frame: it is already at the start or end of the clip")
+    if any(abs(r["t"] - t) < 0.005 for r in shown):
+        raise HTTPException(409, f"there is already a frame at {t:.2f}s")
+    # f00307c = 3.07 s. Its own pattern: the frame picker's f0030 can hold anything from 2.95 to 3.04 s.
+    name = f"f{int(round(t * 100)):05d}c"
+    full, thumb = clip.parent / f"{name}.jpg", clip.parent / f"{name}_thumb.jpg"
+    framelib.cut(clip, t, full)
+    framelib.cut(clip, t, thumb, width=480)
+    rel = lambda p: str(p.relative_to(settings.image_dir))  # noqa: E731
+    new_id = db.add_frame(v["trace_id"], "clip", rel(full), rel(thumb), t, None, width, height)
+    with db.tx() as c:      # the same moment picked again after it was rejected once: show it again
+        c.execute("UPDATE frames SET rejected=0 WHERE id=?", (new_id,))
+    return new_id
+
+
+def _suggest(trace_id: str, frame: dict) -> dict | None:
+    try:
+        return prelabeler.label_frame(trace_id, frame)
+    except Exception as err:  # the frame is still useful without a suggestion
+        LOG.warning("Suggestion for a picked frame failed: %s", err)
+        return None
+
+
+@app.post("/api/frames/{frame_id}/replace")
+def api_replace_frame(frame_id: int, body: GrabIn | None = None):
+    """Reject a frame (e.g. blurry) and take a different moment from the same clip, then ask the model about it.
+    With no body the sharpest unused moment is picked; `step` nudges from this frame's time, `t` names the moment."""
+    f = db.one("SELECT * FROM frames WHERE id=? AND rejected=0", frame_id)
+    if not f:
+        raise HTTPException(404, "frame not found")
+    v, clip = _visit_clip(f["trace_id"])
+    if body and body.t is not None:
+        t = body.t
+    elif body and body.step is not None:
+        if f["t"] is None:
+            raise HTTPException(409, "this frame has no time in the clip to step from")
+        t = f["t"] + body.step
+    else:
+        used = [r["t"] for r in db.q("SELECT t FROM frames WHERE trace_id=? AND kind='clip' AND t IS NOT NULL",
+                                     v["trace_id"])]
+        t = framelib.replacement_time(clip, used)
+        if t is None:
+            raise HTTPException(409, "no other usable frame in this clip")
+    new_id = _cut_frame(v, clip, t, f["width"], f["height"], step_from=f["t"])
+    with db.tx() as c:
+        c.execute("UPDATE frames SET rejected=1 WHERE id=?", (frame_id,))
+    label = db.one("SELECT * FROM labels WHERE trace_id=?", v["trace_id"])
+    if label:
+        ids = json.loads(label["frame_ids"])
+        if frame_id in ids:
+            ids = [new_id if i == frame_id else i for i in ids]
+            fs = json.loads(label["frame_species"] or "{}")
+            if str(frame_id) in fs:       # the new frame is from the same moment's neighbourhood: same species
+                fs[str(new_id)] = fs.pop(str(frame_id))
+            db.set_label_frames(v["trace_id"], ids, fs)
+    new = db.one("SELECT * FROM frames WHERE id=?", new_id)
+    LOG.info("Visit %s: frame %s rejected, replaced by t=%.1fs (frame %s)", v["trace_id"], frame_id, new["t"], new_id)
+    return {"ok": True, "frame": dict(new), "suggestion": _suggest(v["trace_id"], new)}
+
+
+@app.post("/api/visits/{trace_id}/frames")
+def api_add_frame(trace_id: str, body: GrabIn):
+    """Select this frame: add the clip's frame at `t` (where the player is paused) to the visit. It is not put in
+    the label here: the card ticks it, and Confirm or Update saves it like any other ticked frame."""
+    if body.t is None:
+        raise HTTPException(422, "t is required")
+    v, clip = _visit_clip(trace_id)
+    ref = db.one("SELECT width, height FROM frames WHERE trace_id=? AND kind='clip' LIMIT 1", trace_id)
+    if ref:
+        w, h = ref["width"], ref["height"]
+    else:
+        _, w, h = framelib.probe(clip)
+    new_id = _cut_frame(v, clip, body.t, w, h)
+    new = db.one("SELECT * FROM frames WHERE id=?", new_id)
+    LOG.info("Visit %s: frame picked by hand at t=%.1fs (frame %s)", trace_id, new["t"], new_id)
+    return {"ok": True, "frame": dict(new), "suggestion": _suggest(trace_id, new)}
+
+
+@app.delete("/api/visits/{trace_id}/label")
+def api_unlabel(trace_id: str):
+    db.delete_label(trace_id)
+    ha_refresh(trace_id)
+    return {"ok": True}
+
+
+@app.get("/api/species")
+def api_species():
+    rows = db.q("""SELECT s.*, COUNT(v.trace_id) visits FROM species s LEFT JOIN labels l ON l.species=s.name
+                   LEFT JOIN visits v ON v.trace_id=l.trace_id AND v.excluded=0
+                   GROUP BY s.name ORDER BY s.kind DESC, s.name""")
+    from datetime import datetime
+    from .species import FAMILY, FAMILY_NAMES, SEASON_WORDS, season_level
+    month = datetime.now().month
+    out = []
+    for r in rows:
+        lvl = season_level(r["name"], month)
+        fam = FAMILY.get(r["name"])
+        out.append({**dict(r), "season": lvl, "season_text": SEASON_WORDS.get(lvl) if lvl is not None else None,
+                    "family": fam, "family_name": FAMILY_NAMES.get(fam) if fam else None})
+    return out
+
+
+class SpeciesIn(BaseModel):
+    name: str
+    scientific: str = ""
+    kind: str = "bird"
+
+
+@app.post("/api/species")
+def api_add_species(body: SpeciesIn):
+    name = body.name.strip()
+    if not name or body.kind not in ("bird", "other"):
+        raise HTTPException(400, "name and kind (bird/other) required")
+    if name.lower() in species_index():
+        raise HTTPException(409, "already in the list")
+    with db.tx() as c:
+        c.execute("INSERT INTO species(name, scientific, kind) VALUES (?,?,?)", (name, body.scientific.strip(), body.kind))
+    return {"ok": True}
+
+
+@app.get("/api/model")
+def api_model():
+    frames = db.one("SELECT COUNT(*) n FROM frames f JOIN visits v USING(trace_id) "
+                    "WHERE f.rejected=0 AND v.status IN ('frames','prelabelled')")["n"]
+    embedded = db.one("SELECT COUNT(*) n FROM embeddings e JOIN frames f ON f.id=e.frame_id WHERE f.rejected=0")["n"]
+    labelled = db.q("SELECT frame_ids FROM labels JOIN visits USING(trace_id) WHERE excluded=0 AND train=1")
+    lab_frames = {i for r in labelled for i in json.loads(r["frame_ids"])}
+    lab_embedded = db.one(f"SELECT COUNT(*) n FROM embeddings WHERE frame_id IN ({','.join(map(str, lab_frames)) or '0'})")["n"]
+    models = [{**dict(m), "classes": json.loads(m["classes"]), "metrics": json.loads(m["metrics"])}
+              for m in db.q("SELECT * FROM models ORDER BY id DESC LIMIT 20")]
+    vcount = {r["species"]: r["n"] for r in db.q("""SELECT species, COUNT(*) n FROM labels JOIN visits USING(trace_id)
+                                                      WHERE excluded=0 AND train=1 GROUP BY species""")}
+    return {"frames": frames, "embedded": embedded, "labelled_frames": len(lab_frames),
+            "labelled_embedded": lab_embedded, "embed": embed_worker.stats, "trainer": trainer.status,
+            "min_visits": 3, "visits_per_species": vcount, "models": models,
+            "auto_train": {"enabled": settings.auto_train, "hour": settings.auto_train_hour,
+                           "min_new": settings.auto_train_min_new}}
+
+
+class RefetchIn(BaseModel):
+    hours: float = 2
+
+
+refetch_state: dict[str, Any] = {"running": False, "hours": None, "started": None, "finished": None, "result": None}
+
+
+@app.post("/api/clips/refetch")
+def api_clips_refetch(body: RefetchIn):
+    """"Fetch clips again" (Status page): download again every clip from the last hours that Home Assistant now
+    has bigger, in the background. Unlabelled visits get new frames; labelled ones keep theirs."""
+    if not 0 < body.hours <= 48:
+        raise HTTPException(400, "hours must be more than 0 and at most 48")
+    if refetch_state["running"]:
+        raise HTTPException(409, "already fetching clips")
+    refetch_state.update(running=True, hours=body.hours, started=time.time(), finished=None, result=None)
+
+    def run():
+        try:
+            refetch_state["result"] = collector.refetch_recent(body.hours)
+        except Exception as err:   # report, don't kill the thread silently
+            refetch_state["result"] = {"error": str(err)[:200]}
+        finally:
+            refetch_state.update(running=False, finished=time.time())
+    threading.Thread(target=run, name="clip-refetch", daemon=True).start()
+    return {"ok": True}
+
+
+@app.get("/api/clips/refetch")
+def api_clips_refetch_status():
+    return refetch_state
+
+
+@app.post("/api/model/train")
+def api_train():
+    if not trainer.start():
+        raise HTTPException(409, "training is already running")
+    return {"ok": True}
+
+
+@app.get("/api/bakeoff")
+def api_bakeoff():
+    return {"status": bakeoff.status, "models": bakeoff.models(), "results": bakeoff.results(),
+            "labelled_visits": db.one("SELECT COUNT(*) n FROM labels")["n"]}
+
+
+class BakeoffIn(BaseModel):
+    models: list[str]
+    per_species: int = 6
+    total: int = 40
+
+
+@app.post("/api/bakeoff")
+def api_bakeoff_run(body: BakeoffIn):
+    if not body.models:
+        raise HTTPException(400, "pick at least one model")
+    if not bakeoff.start(body.models, max(1, min(body.per_species, 20)), max(1, min(body.total, 200))):
+        raise HTTPException(409, "a comparison is already running")
+    return {"ok": True}
+
+
+@app.post("/api/models/{model_id}/activate")
+def api_activate(model_id: int):
+    if not db.one("SELECT 1 FROM models WHERE id=?", model_id):
+        raise HTTPException(404)
+    with db.tx() as c:
+        c.execute("UPDATE models SET active=(id=?)", (model_id,))
+    n = trainer.predict_all()
+    if settings.ha_publish:
+        recognizer.refresh()
+    return {"ok": True, "predicted": n}
+
+
+@app.delete("/api/models/{model_id}")
+def api_delete_model(model_id: int):
+    """Delete an old model: its database row and its .joblib file. The active model is protected;
+    activate another one first. Past suggestions that named it keep their text (history)."""
+    row = db.one("SELECT * FROM models WHERE id=?", model_id)
+    if not row:
+        raise HTTPException(404)
+    if row["active"]:
+        raise HTTPException(409, "That model is in use. Switch to another model first.")
+    with db.tx() as c:
+        c.execute("DELETE FROM label_checks WHERE model_id=?", (model_id,))
+        c.execute("DELETE FROM models WHERE id=?", (model_id,))
+    try:
+        Path(row["path"]).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"ok": True}
+
+
+@app.get("/img/{path:path}")
+def get_image(request: Request, path: str):
+    """A picture under the image folder. Without a login: only a kept frame of a public visit."""
+    if not logged_in(request):
+        f = db.one("SELECT trace_id FROM frames WHERE (path=? OR thumb=?) AND rejected=0", path, path)
+        if not f or not public_visit(f["trace_id"]):
+            raise HTTPException(404)
+    root = settings.image_dir.resolve()
+    file = (root / path).resolve()
+    if not file.is_relative_to(root) or not file.is_file():
+        raise HTTPException(404)
+    return FileResponse(file)
+
+
+@app.get("/clips/{trace_id}/{name}")
+def get_clip(request: Request, trace_id: str, name: str):
+    """A visit's clip served under a readable name (YYYYMMDD_HHMMSS_species.mp4): plays in the browser and
+    'Save as' / downloads keep that name. The trace id picks the file; a link made before the species was
+    corrected is sent on to the current name. Without a login: public visits only."""
+    v = db.one("SELECT * FROM visits WHERE trace_id=?", trace_id)
+    if not v or not v["clip"] or not (settings.image_dir / v["clip"]).exists():
+        raise HTTPException(404)
+    if not logged_in(request) and not public_visit(trace_id):
+        raise HTTPException(404)
+    current = visit_json(v, species_index())["clip_name"]
+    if name != current:
+        return RedirectResponse(f"{base_path(request)}/clips/{quote(trace_id)}/{quote(current)}", status_code=302)
+    return FileResponse(settings.image_dir / v["clip"], media_type="video/mp4", filename=current,
+                        content_disposition_type="inline")
+
+
+def trim_existing_clips() -> None:
+    """Once: cut the dark start off clips collected before 0.15.1, shift their frames' clip times to match,
+    and remove the old second copies (clip_view.mp4)."""
+    import threading
+
+    def run():
+        done = 0
+        for r in db.q("SELECT trace_id, clip FROM visits WHERE clip IS NOT NULL AND clip_cut IS NULL ORDER BY ts DESC"):
+            if collector.stop.is_set():
+                return
+            p = settings.image_dir / r["clip"]
+            try:
+                cut = framelib.trim_start(p, settings.clip_skip_s) if p.exists() else 0.0
+            except Exception as err:
+                LOG.warning("Visit %s: clip cut failed, left as is: %s", r["trace_id"], err)
+                continue
+            with db.tx() as c:
+                c.execute("UPDATE frames SET t = MAX(0, t - ?) WHERE trace_id=? AND kind='clip'", (cut, r["trace_id"]))
+                c.execute("UPDATE visits SET clip_cut=? WHERE trace_id=?", (cut, r["trace_id"]))
+            p.with_name(framelib.OLD_VIEW_NAME).unlink(missing_ok=True)
+            done += 1
+        if done:
+            LOG.info("Existing clips: cut the first %.1f s from %d", settings.clip_skip_s, done)
+    threading.Thread(target=run, name="clip-cut", daemon=True).start()
+
+
+@app.get("/api/gallery")
+def api_gallery(day: str | None = None, species: str | None = None):
+    """A day's visits of one species (confirmed label first, else the recognised result), newest first."""
+    from datetime import date, datetime, timedelta
+    try:
+        d = date.fromisoformat(day) if day else datetime.now().date()
+    except ValueError:
+        raise HTTPException(400, "day must be YYYY-MM-DD")
+    start = datetime(d.year, d.month, d.day).astimezone().timestamp()
+    end = (datetime(d.year, d.month, d.day) + timedelta(days=1)).astimezone().timestamp()
+    rows = db.q("""SELECT v.*, COALESCE(l.species, v.rec_species) shown, l.species confirmed, l.also
+                   FROM visits v LEFT JOIN labels l USING(trace_id)
+                   WHERE v.ts >= ? AND v.ts < ? AND COALESCE(l.species, v.rec_species) IS NOT NULL
+                   ORDER BY v.ts DESC""", start, end)
+    also = {r["trace_id"]: [s for s in json.loads(r["also"] or "[]") if s != r["shown"]] for r in rows}
+    counts: dict[str, int] = {}
+    for r in rows:
+        for s in [r["shown"], *also[r["trace_id"]]]:
+            if s != "Empty":
+                counts[s] = counts.get(s, 0) + 1
+    chosen = [r for r in rows if r["shown"] == species or species in also[r["trace_id"]]] if species else \
+        [r for r in rows if r["shown"] not in ("Empty",) or also[r["trace_id"]]]
+    index = species_index()
+    visits = []
+    for r in chosen:
+        vj = visit_json(r, index)
+        visits.append({k: vj[k] for k in ("trace_id", "time", "ts", "frames", "clip", "clip_url", "rec_species",
+                                          "rec_source", "rec_conf", "rec_guess", "clip_name", "clip_href")} |
+                      {"species": r["shown"], "also": also[r["trace_id"]], "confirmed": r["confirmed"] is not None,
+                       "frame_species": (vj["label"] or {}).get("frame_species", {})})
+    return {"day": d.isoformat(), "species": species, "counts": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
+            "visits": visits}
+
+
+@app.get("/api/patterns")
+def api_patterns(days: int = 30):
+    """The Patterns page: visits by hour of day (last `days` days), by week, by temperature; the feeder check."""
+    if not 1 <= days <= 3660:
+        raise HTTPException(400, "days must be 1 to 3660")
+    return {"hours": patterns.by_hour(db, days), "weeks": patterns.by_week(db),
+            "temperature": patterns.by_temperature(db, days),
+            "temp_sensor": {"entity": settings.temp_sensor, "token": bool(settings.ha_token), "error": weather.last_error},
+            "feeder": patterns.feeder_quiet(db, settings.feeder_quiet_h)}
+
+
+@app.get("/api/ebird")
+def api_ebird(start: str | None = None, end: str | None = None, format: str = "json"):
+    """eBird checklists, one per day from `start` to `end` (default yesterday), as a file to upload to eBird."""
+    from datetime import date, timedelta
+    from . import ebird
+    try:
+        first = date.fromisoformat(start) if start else date.today() - timedelta(days=1)
+        last = date.fromisoformat(end) if end else first
+    except ValueError:
+        raise HTTPException(400, "start and end must be YYYY-MM-DD")
+    if not 0 <= (last - first).days < 92:
+        raise HTTPException(400, "pick up to 92 days, end not before start")
+    lists = ebird.checklists(db, settings, first, last)
+    if format == "csv":
+        return PlainTextResponse(ebird.to_csv(lists, settings), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="ebird_{first.isoformat()}_{last.isoformat()}.csv"'})
+    return {"checklists": lists, "location": settings.ebird_location, "protocol": settings.ebird_protocol,
+            "region": f"{settings.ebird_state}, {settings.ebird_country}"}
+
+
+@app.get("/api/feederwatch")
+def api_feederwatch(start: str | None = None, format: str = "json"):
+    """A Project FeederWatch count: two days from `start` (default yesterday), most of each species at once."""
+    from datetime import date, timedelta
+    try:
+        first = date.fromisoformat(start) if start else date.today() - timedelta(days=1)
+    except ValueError:
+        raise HTTPException(400, "start must be YYYY-MM-DD")
+    result = feederwatch.count(db, first)
+    if format == "csv":
+        return PlainTextResponse(feederwatch.to_csv(result), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="feederwatch_{result["days"][0]}_{result["days"][-1]}.csv"'})
+    return result
+
+
+@app.get("/api/stats")
+def api_stats():
+    counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM visits GROUP BY status")}
+    LIVE = "FROM labels JOIN visits USING(trace_id) WHERE excluded=0"
+    labelled = db.one(f"SELECT COUNT(*) n {LIVE}")["n"]
+    TRAIN_FRAMES = "CASE WHEN train=1 THEN json_array_length(frame_ids) ELSE 0 END"   # count-only frames don't train
+    frames = db.one(f"SELECT COALESCE(SUM({TRAIN_FRAMES}),0) n {LIVE}")["n"]
+    count_only = db.one(f"SELECT COUNT(*) n {LIVE} AND train=0")["n"]
+    by_species = [dict(r) for r in db.q(f"""SELECT species, COUNT(*) visits,
+                  SUM({TRAIN_FRAMES}) frames, SUM(train=0) count_only,
+                  SUM(source='corrected') corrected {LIVE} GROUP BY species ORDER BY visits DESC""")]
+    agree = db.one(f"SELECT COUNT(*) n, SUM(source='confirmed') ok {LIVE}")
+    excluded = db.one("SELECT COUNT(*) n FROM visits WHERE excluded=1")["n"]
+    try:
+        usage = shutil.disk_usage(settings.image_dir)
+        disk = {"free_gb": round(usage.free / 1024 ** 3, 1), "total_gb": round(usage.total / 1024 ** 3, 1)}
+    except OSError:
+        disk = None
+    return {"version": version_label, "visits": counts, "labelled_visits": labelled, "labelled_frames": frames,
+            "excluded_visits": excluded, "count_only_visits": count_only,
+            "by_species": by_species,
+            "vlm_agreement": (round(agree["ok"] / agree["n"], 3) if agree["n"] else None),
+            "collector": collector.stats, "prelabel": {**prelabeler.stats, "lmstudio": prelabeler.lm.status},
+            "recognition": recognizer.stats if settings.ha_publish else "disabled",
+            "retention": retention.stats(), "triage": triage.stats(), "disk": disk}

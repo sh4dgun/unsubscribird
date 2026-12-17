@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.31.0-3 (local build)
+
+* **LM Studio no longer overrides a sure model.** It used to win whenever it named a species the model hadn't
+  learned, even with the model at 100%, so nuthatches became chickadees and crows and a bird at the feeder became
+  a Turkey Vulture in Home Assistant's gallery. Now LM Studio decides only when the model is unsure, and only with
+  a name on the species list (otherwise the visit is Uncertain and waits for a person). A late LM Studio answer no
+  longer rewrites a sure model's answer. "Female Northern Cardinal" and the like count as the listed species.
+  Built from branch `dev/empty-miss` 8d9cfa3; adds `main.py` to the copied files.
+
 ## 0.31.0-2 (local build)
 
 * **Pre-label prompt names this feeder's birds.** LM Studio is told which bird species have a confirmed label
